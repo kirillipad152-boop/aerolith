@@ -54,6 +54,16 @@ final class NativeSmoke {
                 // Unknown handles must be rejected by JNI without dereferencing them.
             }
             NativePhysics.setEnvironment(world, new double[] {0, 0, -9.81, 0, 0, 0, 1.225, 0, 0, 1_000});
+            long panel = NativePhysics.addBody(world, new double[] {0, 40, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0},
+                    new double[] {0, 0, 0, .5, .5, .5, .5, 0}, new double[0],
+                    new double[] {0, 0, 0, .5, .5, .5, 480}, new double[] {0, .5, 0, 0, 1, 0, 0, 1});
+            double[] samples = NativePhysics.stepWithAirLoads(world, -20, 0, 0, new long[] {panel});
+            int first = 1 + (int) samples[0];
+            if (samples.length != first + 8 || samples[first] != panel || samples[first + 1] != 1
+                    || samples[first + 2] != 0.5 || !(samples[first + 5] < -100)) {
+                throw new AssertionError("The native aerodynamic load did not reach the telemetry");
+            }
+            NativePhysics.removeBody(world, panel);
             checkCapacity(world);
         } finally {
             NativePhysics.destroyWorld(world);

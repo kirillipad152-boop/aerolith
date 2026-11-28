@@ -48,6 +48,8 @@
   "message.aerolith.wind": "Wind (X, Y, Z): %1$s, %2$s, %3$s m/s.",
   "message.aerolith.airflow_on": "Airflow overlay enabled.",
   "message.aerolith.airflow_off": "Airflow overlay disabled.",
+  "message.aerolith.airflow_loads": "Aerodynamic load overlay enabled.",
+  "hud.aerolith.airflow_loads": "Aerodynamic loads · Peak %s N",
   "hud.aerolith.airflow_readout": "Airflow · %1$s m/s · %2$s kg/m³",
   "hud.aerolith.airflow_vacuum": "Airflow · Vacuum",
   "hud.aerolith.airflow_no_craft": "Airflow · No nearby craft",

@@ -76,6 +76,42 @@ final class AirflowStreamlines {
         return high;
     }
 
+    static void submitLoads(PoseStack stack, SubmitNodeCollector collector, List<AirflowTelemetry.Load> loads) {
+        collector.submitCustomGeometry(stack, RenderTypes.linesTranslucentNoDepthWrite(), (pose, out) -> {
+            double peak = AirflowOverlay.peakForce(loads);
+            var normal = new Vector3f();
+            var position = new Vector3f();
+            for (var load : loads) {
+                double magnitude = load.force().length();
+                float intensity = (float) Math.sqrt(magnitude / peak);
+                int color = ARGB.srgbLerp(intensity, 0xFF4CBDE0, 0xFFFF7B3B);
+                Vec3 direction = load.force().scale(1 / magnitude);
+                // A force into the hull can be read from outside as an arrow pointing to its application point.
+                Vec3 tip = load.point().subtract(direction.scale(0.08));
+                Vec3 tail = tip.subtract(direction.scale(0.3 + 1.9 * intensity));
+                Vec3 base = tip.subtract(direction.scale(0.26));
+                Vec3 spread = direction.cross(Math.abs(direction.y) < 0.85 ? new Vec3(0, 1, 0) : new Vec3(1, 0, 0))
+                        .normalize().scale(0.15);
+                line(out, pose, position, normal, tail, tip, color, color, 2.4f);
+                line(out, pose, position, normal, base.add(spread), tip, color, color, 2.4f);
+                line(out, pose, position, normal, base.subtract(spread), tip, color, color, 2.4f);
+            }
+        });
+    }
+
+    private static void line(VertexConsumer out, PoseStack.Pose pose, Vector3f position, Vector3f normal,
+            Vec3 from, Vec3 to, int before, int after, float width) {
+        pose.transformNormal((float) (to.x - from.x), (float) (to.y - from.y), (float) (to.z - from.z), normal).normalize();
+        vertex(out, pose, position, normal, from, before, width);
+        vertex(out, pose, position, normal, to, after, width);
+    }
+
+    private static void vertex(VertexConsumer out, PoseStack.Pose pose, Vector3f position, Vector3f normal,
+            Vec3 point, int color, float width) {
+        pose.pose().transformPosition((float) point.x, (float) point.y, (float) point.z, position);
+        out.addVertex(position).setColor(color).setNormal(normal.x, normal.y, normal.z).setLineWidth(width);
+    }
+
     record Frame(AirflowStreamlines streamlines, double phase, float visibility) {
         void submit(PoseStack stack, SubmitNodeCollector collector) {
             collector.submitCustomGeometry(stack, RenderTypes.linesTranslucentNoDepthWrite(), this::draw);
@@ -93,9 +129,7 @@ final class AirflowStreamlines {
                     Vec3 from = line[j - 1];
                     Vec3 to = line[j];
                     int after = color(j / (double) (line.length - 1), i, strength);
-                    pose.transformNormal((float) (to.x - from.x), (float) (to.y - from.y), (float) (to.z - from.z), normal).normalize();
-                    vertex(out, pose, position, normal, from, before, width);
-                    vertex(out, pose, position, normal, to, after, width);
+                    line(out, pose, position, normal, from, to, before, after, width);
                     before = after;
                 }
             }
@@ -111,10 +145,5 @@ final class AirflowStreamlines {
             return ARGB.color(Math.round((68 + 175 * head) * strength * taper), rgb);
         }
 
-        private static void vertex(VertexConsumer out, PoseStack.Pose pose, Vector3f position, Vector3f normal,
-                Vec3 point, int color, float width) {
-            pose.pose().transformPosition((float) point.x, (float) point.y, (float) point.z, position);
-            out.addVertex(position).setColor(color).setNormal(normal.x, normal.y, normal.z).setLineWidth(width);
-        }
     }
 }

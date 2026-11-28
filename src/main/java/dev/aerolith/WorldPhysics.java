@@ -3,9 +3,12 @@ package dev.aerolith;
 import static dev.aerolith.api.CraftHandle.DEFAULT_FLIGHT_SPEED;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletionException;
@@ -54,6 +57,7 @@ public final class WorldPhysics {
     private final Map<CraftEntity, Body> crafts = new LinkedHashMap<>();
     private final Long2ObjectOpenHashMap<Body> bodies = new Long2ObjectOpenHashMap<>();
     private final Map<ChunkPos, Integer> flightTickets = new HashMap<>();
+    private final LinkedHashSet<Body> airWatches = new LinkedHashSet<>();
     private WorldCraftStorage storage;
     private long world;
     private static final ExecutorService STEPPER = Executors.newCachedThreadPool(task -> {
@@ -64,8 +68,8 @@ public final class WorldPhysics {
     private static final boolean SYNC = Boolean.getBoolean("aerolith.syncPhysics");
     private static final long GRACE_MS = 15;
     /** The worker owns the native world during a step; Java craft state is still owned by the server thread. */
-    private Future<double[]> flight;
-    private double[] landed;
+    private Future<StepResult> flight;
+    private StepResult landed;
     /** Test-only delay for this dimension's next few steps. */
     long testStepDelayMs;
     private int awake;
@@ -73,6 +77,8 @@ public final class WorldPhysics {
     private Vec3 wind = Vec3.ZERO;
     private FlightEnvironment environment = FlightEnvironment.NORMAL;
     private FlightEnvironment appliedEnvironment = FlightEnvironment.NORMAL;
+
+    private record StepResult(double[] moved, double[] samples) {}
 
     private static final class Body {
         final CraftEntity craft;
@@ -86,6 +92,8 @@ public final class WorldPhysics {
         Map<ChunkPos, Terrain.Range> distantGround = Map.of();
         ChunkPos ticket;
         Grab grab;
+        List<AirflowTelemetry.Load> airLoads = List.of();
+        long airSampleAt = Long.MIN_VALUE;
 
         Body(CraftEntity craft) {
             this.craft = craft;
@@ -546,6 +554,9 @@ public final class WorldPhysics {
 
     private void detach(Body body) {
         release(body);
+        airWatches.remove(body);
+        body.airLoads = List.of();
+        body.airSampleAt = Long.MIN_VALUE;
         if (body.id != 0) {
             collectStep();
             bodies.remove(body.id);
@@ -553,6 +564,19 @@ public final class WorldPhysics {
             body.id = 0;
         }
         body.checkAt = 0;
+    }
+
+    void watchAirLoads(CraftEntity craft) {
+        Body body = crafts.get(craft);
+        if (body != null && body.id != 0 && body.active && !failed && !craft.anchored() && airWatches.size() < 32) {
+            airWatches.add(body);
+        }
+    }
+
+    List<AirflowTelemetry.Load> recentAirLoads(CraftEntity craft) {
+        Body body = crafts.get(craft);
+        return body != null && body.id != 0 && body.active && !failed && !craft.anchored()
+                && body.airSampleAt >= level.getGameTime() - 12 ? body.airLoads : List.of();
     }
 
     private void claim(Body body, Terrain.Range range) {
@@ -684,19 +708,24 @@ public final class WorldPhysics {
                 border.getMaxX(), 20_000_000, border.getMaxZ());
         long steppingWorld = world, delay = testStepDelayMs;
         Vec3 steppingWind = wind;
+        long[] watches = airWatches.isEmpty() ? NativePhysics.NO_WATCHES : airWatches.stream().mapToLong(body -> body.id).toArray();
+        airWatches.clear();
         // Juno 0.1.0 hooks this exact submit(Callable) in tick() to apply pulls before the worker starts.
-        flight = STEPPER.submit(() -> step(steppingWorld, steppingWind, delay));
+        flight = STEPPER.submit(() -> step(steppingWorld, steppingWind, delay, watches));
         if (SYNC) {
             collectStep();
             applyLanded();
         }
     }
 
-    private static double[] step(long world, Vec3 wind, long delay) {
+    private static StepResult step(long world, Vec3 wind, long delay, long[] watches) {
         long start = Perf.begin();
         try {
             if (delay > 0) Thread.sleep(delay);
-            return NativePhysics.step(world, wind.x, wind.y, wind.z);
+            if (watches.length == 0) return new StepResult(NativePhysics.step(world, wind.x, wind.y, wind.z), null);
+            double[] data = NativePhysics.stepWithAirLoads(world, wind.x, wind.y, wind.z, watches);
+            int split = 1 + (int) data[0];
+            return new StepResult(Arrays.copyOfRange(data, 1, split), Arrays.copyOfRange(data, split, data.length));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted during the physics step", interrupted);
@@ -706,10 +735,26 @@ public final class WorldPhysics {
     }
 
     private void applyLanded() {
-        double[] moved = landed;
-        if (moved == null) return;
+        if (landed == null) return;
+        double[] moved = landed.moved();
+        double[] samples = landed.samples();
         landed = null;
         long now = level.getGameTime();
+        if (samples != null) for (int i = 0; i < samples.length;) {
+            Body body = bodies.get((long) samples[i++]);
+            int count = (int) samples[i++];
+            if (body == null) {
+                i += count * 6;
+                continue;
+            }
+            List<AirflowTelemetry.Load> loads = new ArrayList<>(count);
+            for (int j = 0; j < count; j++, i += 6) {
+                loads.add(new AirflowTelemetry.Load(new Vec3(samples[i], samples[i + 1], samples[i + 2]),
+                        new Vec3(samples[i + 3], samples[i + 4], samples[i + 5])));
+            }
+            body.airLoads = loads;
+            body.airSampleAt = now;
+        }
         awake = moved.length / NativePhysics.RECORD;
         long applyStart = Perf.begin();
         for (int i = 0; i < moved.length; i += NativePhysics.RECORD) {
@@ -862,6 +907,7 @@ public final class WorldPhysics {
             // The world is being discarded; a failed step has no pose to keep.
         }
         landed = null;
+        airWatches.clear();
         for (Body body : crafts.values()) {
             release(body);
             setTicket(body, null);

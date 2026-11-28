@@ -12,6 +12,6 @@ public final class Network {
         TowStaffInput.register(registrar);
         CraftCrack.register(registrar);
         PlotSync.register(registrar);
-        AirflowTelemetry.register(registrar.versioned("1").optional());
+        AirflowTelemetry.register(registrar.versioned("2").optional());
     }
 }

@@ -218,6 +218,40 @@ fn grouped_air_pressure_preserves_force_and_torque_and_does_not_group_wet_or_spi
 }
 
 #[test]
+fn shadow_reduces_foil_lift_until_the_wall_is_removed_and_vacuum_clears_loads() {
+    let mut world = World::default();
+    let wing = [1., 0., 0., 0., 0., 1., 0., 1.];
+    let wall = [0., -2., 4., 2., 2., 0.5, 100., 0., 0.];
+    let wind = Vec3::new(0., 3., -30.);
+    let pose = state(0., 100., 0.);
+    let mut fly = |boxes: &[f64], wind: Vec3| {
+        world.add_uniform(1, &pose, boxes, &wing).unwrap();
+        let output = world.step_with_air_loads(wind, &[1]).unwrap();
+        let start = output[0] as usize + 1;
+        assert_eq!(&output[start..start + 2], &[1., 1.]);
+        let lift = output[start + 6].abs();
+        let body = &world.bodies[world.crafts[&1].handle];
+        let upward_change = (body.linvel().y + GRAVITY * TICK).abs();
+        world.remove_body(1).unwrap();
+        (lift, upward_change)
+    };
+    let open = fly(&CUBE, wind);
+    let shielded = fly(&[CUBE, wall].concat(), wind);
+    let clear_again = fly(&CUBE, wind);
+    let backwind = fly(&[CUBE, wall].concat(), Vec3::new(0., 3., 30.));
+    assert!(open.0 > 100. && shielded.0 < open.0 * 0.35 && backwind.0 > shielded.0 * 2.5);
+    // Compare acceleration accounting for the added wall mass.
+    assert!(shielded.1 * 17. < open.1 * 0.4);
+    near(clear_again.0, open.0, 1.0e-9);
+    world.add_uniform(1, &pose, &CUBE, &wing).unwrap();
+    let first = world.step_with_air_loads(wind, &[1]).unwrap();
+    assert_eq!(first[first[0] as usize + 2], 1.);
+    world.set_environment(Environment::parse(&[0.; 10]).unwrap());
+    let vacuum = world.step_with_air_loads(wind, &[1]).unwrap();
+    assert_eq!(&vacuum[vacuum[0] as usize + 1..], &[1., 0.]);
+}
+
+#[test]
 fn compound_mass_com_full_inertia_and_com_impulse_are_physical() {
     let mut w = World::default();
     let a = [-1., 0., 0., 0.5, 0.5, 0.5, 100., 0.7, 0.];

@@ -151,6 +151,15 @@ airspeed relative to the craft and local air density from the server. The lines 
 around an approximation of the hull; there are no lines in vacuum or still air. Multiplayer servers need to support airflow
 telemetry; the rest of the network protocol is unchanged.
 
+`/aerolith airflow loads` instead draws arrows for the strongest 24 measured surface loads of the selected craft. Arrow
+direction shows the applied force; length and a blue-to-orange scale compare magnitudes on that craft. The HUD reports the
+largest sampled force in newtons. This is the last physics substep sampled by the server, not a calculation on the client.
+The new telemetry requires matching versions on the server and client; normal flight does not require the overlay.
+
+The solver casts upstream rays against the craft's own solid geometry so a panel or wing behind a wall sees reduced load.
+The geometric shadow fades out over 16 blocks; this is not a wake or turbulence simulation. On hulls with more than 16,384
+aerodynamic panels, it keeps the uniform-flow approximation to bound CPU work.
+
 Operators can run `/aerolith testflight` to check live flight through unloaded chunks. The command finds an unloaded route,
 launches a one-block craft, checks its movement and a scheduled redstone lamp tick, then removes the test craft.
 

@@ -244,6 +244,8 @@ struct Craft {
     surfaces: Vec<Surface>,
     /// Equivalent forces at the area centroids in uniform air, for pure translation only.
     translation_surfaces: Vec<Surface>,
+    shadow: Option<fluids::Shadow>,
+    air_loads: Vec<fluids::AirLoad>,
     frozen: Option<RigidBodyVelocity>,
     throttle: f64,
     /// How far the flaps are down, from 0 to 1.
@@ -474,10 +476,12 @@ impl World {
             moved: false,
             loads: Vec::new(),
             handle,
+            shadow: fluids::Shadow::new(&boxes, &surfaces),
             boxes,
             cavity_boxes,
-            translation_surfaces: fluids::translation_surfaces(&surfaces),
+            translation_surfaces: fluids::translation_surfaces(&surfaces, &[]),
             surfaces,
+            air_loads: Vec::new(),
             frozen: None,
             throttle: 0.0,
             flaps: 0.0,
@@ -732,6 +736,33 @@ impl World {
     fn step(&mut self, wind: Vec3) -> Result<Vec<f64>> {
         self.advance(wind)?;
         let mut output = Vec::new();
+        self.write_poses(&mut output);
+        Ok(output)
+    }
+
+    fn step_with_air_loads(&mut self, wind: Vec3, watch: &[i64]) -> Result<Vec<f64>> {
+        for &id in watch {
+            if let Some(craft) = self.crafts.get_mut(&id) {
+                craft.air_loads.clear();
+            }
+        }
+        self.advance_sampled(wind, watch)?;
+        let mut output = vec![0.];
+        self.write_poses(&mut output);
+        output[0] = (output.len() - 1) as f64;
+        for &id in watch {
+            let Some(craft) = self.crafts.get(&id) else { continue };
+            output.push(id as f64);
+            output.push(craft.air_loads.len() as f64);
+            for load in &craft.air_loads {
+                output.extend_from_slice(load.point.coords.as_slice());
+                output.extend_from_slice(load.force.as_slice());
+            }
+        }
+        Ok(output)
+    }
+
+    fn write_poses(&self, output: &mut Vec<f64>) {
         for (id, craft) in &self.crafts {
             let body = &self.bodies[craft.handle];
             let asleep = body.is_sleeping();
@@ -741,7 +772,6 @@ impl World {
                 output.push(f64::from(u8::from(asleep)));
             }
         }
-        Ok(output)
     }
 
     /// Whether everything awake lies on something, slowly, with nothing but weight acting on it.
@@ -779,6 +809,10 @@ impl World {
     }
 
     fn advance(&mut self, wind: Vec3) -> Result<()> {
+        self.advance_sampled(wind, &[])
+    }
+
+    fn advance_sampled(&mut self, wind: Vec3, watch: &[i64]) -> Result<()> {
         bound(
             wind.iter().copied(),
             -MAX_MEDIUM_SPEED,
@@ -839,7 +873,8 @@ impl World {
                     craft.max_speed,
                     craft.max_spin,
                 ));
-                fluids::apply_forces(body, craft, &self.water, self.environment, wind, dt, &mut self.fluid_scratch)?;
+                let sample = sub + 1 == substeps && watch.binary_search(&craft.id).is_ok();
+                fluids::apply_forces(body, craft, &self.water, self.environment, wind, dt, &mut self.fluid_scratch, sample)?;
                 cap_velocities(body, craft.max_speed, craft.max_spin)?;
                 // Foreseen contacts stop a body at the surface, but only along its linear path. The exact sweep rebuilds a
                 // tree of every collider in the world and ignores shorter moves than this anyway.

@@ -462,6 +462,28 @@ pub extern "system" fn Java_dev_aerolith_NativePhysics_step<'a>(
     .resolve::<JavaException>()
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_aerolith_NativePhysics_stepWithAirLoads<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    world: jlong,
+    wind_x: jdouble,
+    wind_y: jdouble,
+    wind_z: jdouble,
+    watched: jni::objects::JLongArray<'a>,
+) -> JDoubleArray<'a> {
+    env.with_env(|env| {
+        let mut ids = read_array(env, &watched, 32)?;
+        ids.sort_unstable();
+        ids.dedup();
+        let data = in_world(world, |w| w.step_with_air_loads(Vec3::new(wind_x, wind_y, wind_z), &ids))?;
+        let array = env.new_double_array(data.len())?;
+        array.set_region(env, 0, &data)?;
+        Ok(array)
+    })
+    .resolve::<JavaException>()
+}
+
 #[test]
 fn one_busy_world_does_not_lock_the_rest() {
     use std::{sync::mpsc, thread, time::Duration};

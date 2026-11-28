@@ -11,6 +11,8 @@ use crate::environment::AIR_DENSITY;
 use submerged::{BoxFrame, OrientedBox, Polygons};
 
 mod submerged;
+mod shadow;
+pub(super) use shadow::Shadow;
 
 /// Low-speed viscous and wave-radiation water damping (equivalent velocity floor m/s) so floating rafts settle smoothly.
 const WATER_LINEAR_DRAG: f64 = 0.25;
@@ -380,20 +382,22 @@ pub(super) struct Scratch {
     wet: Vec<WetBox>,
     cavity_wet: Vec<WetBox>,
     polygons: Polygons,
+    shadow_stack: Vec<u32>,
 }
 
 /// In uniform air, equal normals on a translating body see the same pressure. Their force
 /// and moment are therefore exactly those of one face at the area-weighted centroid.
-pub(super) fn translation_surfaces(surfaces: &[Surface]) -> Vec<Surface> {
+pub(super) fn translation_surfaces(surfaces: &[Surface], weights: &[f64]) -> Vec<Surface> {
     let mut groups = BTreeMap::new();
     // A control surface leans by an amount that depends on where it is, so it cannot be merged with another.
     let mut controls = Vec::new();
-    for s in surfaces {
+    for (i, s) in surfaces.iter().enumerate() {
         if matches!(s.kind, SurfaceKind::Thrust) || s.magnitude == 0.0 {
             continue;
         }
+        let magnitude = s.magnitude * weights.get(i).copied().unwrap_or(1.);
         if s.kind.is_control() {
-            controls.push(*s);
+            controls.push(Surface { magnitude, ..*s });
             continue;
         }
         let normal: [u64; 3] = std::array::from_fn(|i| {
@@ -408,8 +412,8 @@ pub(super) fn translation_surfaces(surfaces: &[Surface]) -> Vec<Surface> {
             magnitude: 0.0,
             ..*s
         });
-        group.point.coords += s.point.coords * s.magnitude;
-        group.magnitude += s.magnitude;
+        group.point.coords += s.point.coords * magnitude;
+        group.magnitude += magnitude;
     }
     groups
         .into_values()
@@ -431,13 +435,17 @@ fn accumulate_buoyancy(samples: &[WetBox], com: Pos, buoyancy_per_volume: Vec3, 
 
 pub(super) fn apply_forces(
     body: &mut RigidBody,
-    craft: &Craft,
+    craft: &mut Craft,
     water: &WaterGrid,
     environment: Environment,
     wind: Vec3,
     dt: f64,
     scratch: &mut Scratch,
+    sample_loads: bool,
 ) -> Result<()> {
+    if sample_loads {
+        craft.air_loads.clear();
+    }
     let pose = *body.position();
     let com = *body.center_of_mass();
     let gravity = environment.gravity_at(com.coords);
@@ -521,32 +529,101 @@ pub(super) fn apply_forces(
         drag.apply(body);
         return Ok(());
     }
-    let surfaces = if !near_water && angular == Vec3::zeros() {
-        &craft.translation_surfaces
-    } else {
-        &craft.surfaces
-    };
     // One change of frame for the whole body: normals, lever arms and the foil chord are already local.
     let air_velocity = pose.rotation.inverse_transform_vector(&(linear - wind));
     let local_spin = pose.rotation.inverse_transform_vector(&angular);
-    let local_com = body.local_center_of_mass();
+    let local_com = *body.local_center_of_mass();
+    let uniform = !near_water && angular == Vec3::zeros();
+    if let Some(shadow) = &mut craft.shadow {
+        shadow.update(&craft.surfaces, air_velocity, local_spin, local_com, craft.radius, &mut scratch.shadow_stack);
+        if uniform && std::mem::take(&mut shadow.regroup) {
+            craft.translation_surfaces = translation_surfaces(&craft.surfaces, &shadow.weights);
+        }
+    }
+    // The chosen force path must not depend on whether somebody has opened the overlay.
+    let surfaces = if uniform { &craft.translation_surfaces } else { &craft.surfaces };
     let mut air = FluidImpulse::default();
-    for surface in surfaces {
-        if matches!(surface.kind, SurfaceKind::Thrust) {
-            continue;
+    for (i, surface) in surfaces.iter().enumerate() {
+        let exposure = if uniform { 1. } else { cached_exposure(craft, i) };
+        if let Some((arm, relative, impulse)) = air_impulse(
+            craft, surface, local_com, air_velocity, local_spin, air_density, dt,
+            near_water.then_some((water, &pose)), exposure,
+        ) {
+            air.add(arm, relative, impulse);
+            if sample_loads && !uniform {
+                record_load(&mut craft.air_loads, surface.point, impulse);
+            }
         }
-        if near_water && water.contains(pose * surface.point) {
-            continue;
-        }
-        let arm = surface.point - local_com;
-        let relative = air_velocity + local_spin.cross(&arm);
-        let normal = surface.direction;
-        let force = match surface.kind {
-            SurfaceKind::Face => {
-                let speed = relative.norm();
-                if speed < 1.0e-9 {
-                    continue;
+    }
+    drag.work += air.work;
+    drag.total += pose.rotation * air.total;
+    drag.moment += pose.rotation * air.moment;
+    let scale = drag.apply(body);
+    if sample_loads {
+        if scale == 0. {
+            craft.air_loads.clear();
+        } else {
+            if uniform {
+                // Expand grouped forces using exactly the cached weights used for the physics step.
+                for (i, surface) in craft.surfaces.iter().enumerate() {
+                    if let Some((_, _, impulse)) = air_impulse(
+                        craft, surface, local_com, air_velocity, local_spin, air_density, dt, None, cached_exposure(craft, i),
+                    ) {
+                        record_load(&mut craft.air_loads, surface.point, impulse);
+                    }
                 }
+            }
+            for load in &mut craft.air_loads {
+                load.force *= scale / dt;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) const MAX_AIR_LOADS: usize = 24;
+
+pub(super) struct AirLoad {
+    pub point: Pos,
+    pub force: Vec3,
+    strength: f64,
+}
+
+fn record_load(samples: &mut Vec<AirLoad>, point: Pos, impulse: Vec3) {
+    let strength = impulse.norm_squared();
+    if strength < 1.0e-18 {
+        return;
+    }
+    let load = AirLoad { point, force: impulse, strength };
+    if samples.len() < MAX_AIR_LOADS {
+        samples.push(load);
+    } else if let Some(weakest) = samples.iter_mut().min_by(|a, b| a.strength.total_cmp(&b.strength))
+        && strength > weakest.strength {
+        *weakest = load;
+    }
+}
+
+fn cached_exposure(craft: &Craft, surface: usize) -> f64 {
+    craft.shadow.as_ref().and_then(|shadow| shadow.weights.get(surface)).copied().unwrap_or(1.)
+}
+
+fn air_impulse(
+    craft: &Craft, surface: &Surface, com: Pos, velocity: Vec3, spin: Vec3,
+    density: f64, dt: f64, water: Option<(&WaterGrid, &Pose)>, exposure: f64,
+) -> Option<(Vec3, Vec3, Vec3)> {
+    if matches!(surface.kind, SurfaceKind::Thrust)
+        || water.is_some_and(|(grid, pose)| grid.contains(pose * surface.point)) {
+        return None;
+    }
+    let arm = surface.point - com;
+    let relative = velocity + spin.cross(&arm);
+    let speed = relative.norm();
+    if speed < 1.0e-9 {
+        return None;
+    }
+    let normal = surface.direction;
+    let force = match surface.kind {
+            SurfaceKind::Face => {
                 let vn = relative.dot(&normal);
                 let tangential = relative - normal * vn;
                 // Attached viscous skin friction acts on windward/grazing faces and decays in separated wake flow.
@@ -567,14 +644,11 @@ pub(super) fn apply_forces(
                 Vec3::z(),
                 deflection(craft, surface, &arm),
             ),
-        };
-        air.add(arm, relative, force * (surface.magnitude * dt * (air_density / AIR_DENSITY)));
+    };
+    if force == Vec3::zeros() || surface.magnitude == 0. {
+        return None;
     }
-    drag.work += air.work;
-    drag.total += pose.rotation * air.total;
-    drag.moment += pose.rotation * air.moment;
-    drag.apply(body);
-    Ok(())
+    Some((arm, relative, force * (surface.magnitude * dt * (density / AIR_DENSITY) * exposure)))
 }
 
 /// Skin-friction shear coefficient along exposed exterior hull surfaces.
@@ -663,14 +737,14 @@ impl FluidImpulse {
         self.moment += arm.cross(&impulse);
     }
 
-    fn apply(self, body: &mut RigidBody) {
+    fn apply(self, body: &mut RigidBody) -> f64 {
         let Self {
             work,
             total,
             moment,
         } = self;
         if work <= 0.0 {
-            return;
+            return 0.;
         }
         let mass = body.mass_properties();
         let response = total.dot(&mass.effective_inv_mass.component_mul(&total))
@@ -679,6 +753,7 @@ impl FluidImpulse {
         let scale = work / (work + response);
         body.apply_impulse(total * scale, false);
         body.apply_torque_impulse(moment * scale, false);
+        scale
     }
 }
 

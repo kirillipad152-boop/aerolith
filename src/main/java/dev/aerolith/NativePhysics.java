@@ -23,6 +23,7 @@ final class NativePhysics {
     }
 
     private static final double[] NO_CAVITIES = {};
+    static final long[] NO_WATCHES = {};
 
     static native long addBodyWithCavities(long world, double[] state, double[] boxes, double[] frictionCells,
             double[] masses, double[] surfaces, double[] cavities);
@@ -50,6 +51,8 @@ final class NativePhysics {
     static final int RECORD = 15;
     // Output: for every body that moved, its handle, its pose in the same format, and 1 if it is asleep now.
     static native double[] step(long world, double windX, double windY, double windZ);
+    // Pose count and pose values, then per watched body: id, count, and local application point xyz and force xyz in N.
+    static native double[] stepWithAirLoads(long world, double windX, double windY, double windZ, long[] watched);
 
     private static void load() {
         String osName = System.getProperty("os.name");

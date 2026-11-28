@@ -31,6 +31,7 @@ final class CraftRenderer extends EntityRenderer<CraftEntity, CraftRenderer.Stat
         List<Crack> cracks = new ArrayList<>();
         List<Outline> outlines = new ArrayList<>();
         AirflowStreamlines.Frame airflow;
+        List<AirflowTelemetry.Load> airLoads = List.of();
         BlockPos origin;
     }
     private record Crack(BlockPos offset, List<BlockStateModelPart> parts, int phase, boolean translucent) {}
@@ -52,6 +53,7 @@ final class CraftRenderer extends EntityRenderer<CraftEntity, CraftRenderer.Stat
         super.extractRenderState(craft, render, partialTick);
         render.rotation = craft.orientation(partialTick);
         render.airflow = AirflowOverlay.frame(craft, render.rotation, partialTick);
+        render.airLoads = AirflowOverlay.loads(craft);
         render.origin = craft.plotOrigin();
         var client = Minecraft.getInstance();
         PlotLevel plot = PlotClient.shadow();
@@ -102,6 +104,7 @@ final class CraftRenderer extends EntityRenderer<CraftEntity, CraftRenderer.Stat
             collector.submitShapeOutline(pose, Shapes.create(outline.box), RenderTypes.linesTranslucent(), outline.color, 2f, false);
         }
         if (render.airflow != null) render.airflow.submit(pose, collector);
+        if (!render.airLoads.isEmpty()) AirflowStreamlines.submitLoads(pose, collector, render.airLoads);
         pose.popPose();
     }
 
