@@ -1,17 +1,15 @@
 package dev.aerolith;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import it.unimi.dsi.fastutil.doubles.DoubleArrayList;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.Blocks;
@@ -40,6 +38,7 @@ final class Hull {
     final double cavityVolume;
     final AABB localBounds;
     final List<AABB> collisionBoxes;
+    final BoxIndex bodyBoxes;
     private final List<Part> parts;
     final double[] surfaces;
     final double[] cavities;
@@ -59,16 +58,23 @@ final class Hull {
         this.blocks = List.copyOf(blocks);
         boolean singleBlock = blocks.size() == 1;
         var cells = singleBlock ? null : new Long2ObjectOpenHashMap<AABB[]>(blocks.size());
-        var fullBlocks = singleBlock ? null : new it.unimi.dsi.fastutil.longs.LongOpenHashSet(blocks.size());
+        var fullBlocks = singleBlock ? null : new LongOpenHashSet(blocks.size());
         int sealCount = 0;
         int sealMinX = Integer.MAX_VALUE, sealMinY = Integer.MAX_VALUE, sealMinZ = Integer.MAX_VALUE;
         int sealMaxX = Integer.MIN_VALUE, sealMaxY = Integer.MIN_VALUE, sealMaxZ = Integer.MIN_VALUE;
         List<Part> parts = new ArrayList<>(blocks.size());
         List<Part> pickParts = new ArrayList<>();
+        List<AABB> movement = null;
         for (CraftBlock block : blocks) {
             BlockPos p = block.offset();
             double x = p.getX() - 0.5, y = p.getY() - 0.5, z = p.getZ() - 0.5;
             List<AABB> shapes = Materials.boxes(block.state());
+            List<AABB> entityShapes = Materials.entityBoxes(block.state());
+            if (movement == null && entityShapes != shapes) {
+                movement = new ArrayList<>(blocks.size());
+                for (Part part : parts) movement.add(part.box);
+            }
+            if (movement != null) for (AABB box : entityShapes) movement.add(box.move(x, y, z));
             if (shapes.isEmpty()) {
                 for (AABB b : Materials.outline(block.state())) pickParts.add(new Part(block, b.move(x, y, z), 0.0));
                 continue;
@@ -104,7 +110,8 @@ final class Hull {
         this.parts = List.copyOf(parts);
         List<AABB> cBoxes = new ArrayList<>(parts.size());
         for (Part part : parts) cBoxes.add(part.box);
-        collisionBoxes = new BoxIndex(cBoxes);
+        bodyBoxes = new BoxIndex(cBoxes);
+        collisionBoxes = movement == null ? bodyBoxes : new BoxIndex(movement);
         DoubleArrayList surfaces = new DoubleArrayList(blocks.size() * 12);
         Vec3 weighted = Vec3.ZERO;
         double kg = 0.0;
@@ -121,7 +128,7 @@ final class Hull {
             CraftBlock only = blocks.getFirst();
             AABB[] own = parts.isEmpty() ? NO_BOXES : new AABB[parts.size()];
             for (int i = 0; i < parts.size(); i++) own[i] = parts.get(i).box;
-            emitBlockSurfaces(surfaces, only, own, null, null);
+            emitBlockSurfaces(surfaces, only.offset(), Materials.aero(only.state()), own, null, null);
         } else {
             for (CraftBlock block : blocks) {
                 BlockPos p = block.offset();
@@ -140,19 +147,20 @@ final class Hull {
                     // Completely surrounded full block has no exposed exterior faces.
                     continue;
                 }
-                emitBlockSurfaces(surfaces, block, own == null ? NO_BOXES : own, full ? fullBlocks : null, cells);
+                emitBlockSurfaces(surfaces, p, aero, own == null ? NO_BOXES : own, full ? fullBlocks : null, cells);
             }
         }
         if (kg <= 0.0 || bounds == null) throw new IllegalArgumentException("A hull needs at least one solid block");
         this.mass = kg;
         this.localCom = weighted.scale(1.0 / kg);
         double extent = 0;
-        for (AABB box : collisionBoxes) {
+        for (AABB box : bodyBoxes) {
             Vec3 d = box.getCenter().subtract(localCom);
             extent = Math.max(extent, new Vec3(Math.abs(d.x) + box.getXsize() * 0.5,
                     Math.abs(d.y) + box.getYsize() * 0.5, Math.abs(d.z) + box.getZsize() * 0.5).length());
         }
         this.radius = extent;
+        if (movement != null) for (AABB box : movement) bounds = bounds.minmax(box);
         this.localBounds = bounds;
         this.surfaces = surfaces.toDoubleArray();
         if (!singleBlock && sealCount >= 6
@@ -171,13 +179,12 @@ final class Hull {
 
     private static void emitBlockSurfaces(
             DoubleArrayList surfaces,
-            CraftBlock block,
+            BlockPos p,
+            Materials.AeroProperty aero,
             AABB[] own,
-            it.unimi.dsi.fastutil.longs.LongOpenHashSet fullBlocks,
+            LongOpenHashSet fullBlocks,
             Long2ObjectOpenHashMap<AABB[]> cells
     ) {
-        BlockPos p = block.offset();
-        Materials.AeroProperty aero = Materials.aero(block.state());
         Direction skipFoilAxis = null;
         if (aero != null && aero.surfaceKind() != 0) {
             Vec3 center = Vec3.atLowerCornerOf(p);
@@ -431,7 +438,7 @@ final class Hull {
         Pick best = null;
         Vec3 end = origin.add(direction.scale(reach));
         // Solid parts are found through the index; the rest are few.
-        for (int index : ((BoxIndex) collisionBoxes).near(new AABB(origin, end).inflate(1.0e-6))) {
+        for (int index : bodyBoxes.near(new AABB(origin, end).inflate(1.0e-6))) {
             best = closer(best, parts.get(index), origin, end);
         }
         for (Part part : pickParts) best = closer(best, part, origin, end);
@@ -457,8 +464,13 @@ final class Hull {
         return faces[best];
     }
 
-    /** Groups of blocks that touch face to face. */
+    /** Groups of block cells touching by a face, edge or corner. Try the cheaper face check for ordinary hulls first. */
     static List<List<CraftBlock>> components(List<CraftBlock> blocks) {
+        var groups = components(blocks, false);
+        return groups.size() > 1 ? components(blocks, true) : groups;
+    }
+
+    private static List<List<CraftBlock>> components(List<CraftBlock> blocks, boolean diagonals) {
         var pending = new Long2ObjectOpenHashMap<CraftBlock>(blocks.size());
         for (CraftBlock block : blocks) pending.put(block.offset().asLong(), block);
         List<List<CraftBlock>> groups = new ArrayList<>();
@@ -467,10 +479,22 @@ final class Hull {
             List<CraftBlock> group = new ArrayList<>();
             group.add(first);
             for (int i = 0; i < group.size(); i++) {
-                BlockPos offset = group.get(i).offset();
-                for (Direction face : FACES) {
-                    CraftBlock next = pending.remove(neighborKey(offset, face));
-                    if (next != null) group.add(next);
+                long key = group.get(i).offset().asLong();
+                if (!diagonals) {
+                    for (Direction face : FACES) {
+                        CraftBlock next = pending.remove(BlockPos.offset(key, face.getStepX(), face.getStepY(), face.getStepZ()));
+                        if (next != null) group.add(next);
+                    }
+                } else {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        for (int dy = -1; dy <= 1; dy++) {
+                            for (int dz = -1; dz <= 1; dz++) {
+                                if (dx == 0 && dy == 0 && dz == 0) continue;
+                                CraftBlock next = pending.remove(BlockPos.offset(key, dx, dy, dz));
+                                if (next != null) group.add(next);
+                            }
+                        }
+                    }
                 }
             }
             groups.add(group);
@@ -483,27 +507,10 @@ final class Hull {
     }
 
     static boolean connected(List<CraftBlock> blocks) {
-        Set<BlockPos> remaining = new HashSet<>();
-        for (CraftBlock block : blocks) {
-            remaining.add(block.offset());
-        }
-        if (remaining.isEmpty() || remaining.size() != blocks.size()) {
-            return false;
-        }
-        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
-        BlockPos first = blocks.getFirst().offset();
-        queue.add(first);
-        remaining.remove(first);
-        while (!queue.isEmpty()) {
-            BlockPos p = queue.remove();
-            for (Direction face : FACES) {
-                BlockPos next = p.relative(face);
-                if (remaining.remove(next)) {
-                    queue.add(next);
-                }
-            }
-        }
-        return remaining.isEmpty();
+        if (blocks.isEmpty()) return false;
+        var cells = new LongOpenHashSet(blocks.size());
+        for (CraftBlock block : blocks) cells.add(block.offset().asLong());
+        return cells.size() == blocks.size() && components(blocks).size() == 1;
     }
 
     static boolean validOffset(BlockPos offset) {

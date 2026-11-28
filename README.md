@@ -17,7 +17,7 @@ Aerolith turns any structure you build into a **physics craft**: a rigid body wi
 
 The **Physics Assembler** block (crafted from iron ingots, an amethyst block, copper ingots and a piston) is the survival way to make a craft. Use it to turn the structure it is part of into a craft: every block that touches it, and the blocks touching those, within its range. Sneak-use it with an empty hand to cycle the range (1, 2, 4, 8, 16, 32 or 50 blocks on each axis from itself; 50 is a cube of just over a million blocks). Used again once it is part of a craft, it turns the craft back into blocks.
 
-A craft holds up to **1,000,000 blocks** and spans up to 255 blocks on each axis. At most 16,384 crafts are loaded per dimension. These are limits on size and count, not a promise of 20 TPS at full load.
+A craft holds up to **1,000,000 blocks** and spans up to 255 blocks on each axis. At most 16,384 crafts are loaded per dimension. These are limits on size and count, not a promise of 20 TPS at full load. A craft can move above or below the world's build height without freezing or being deleted by the void. Docking still requires valid block positions, and physics still pauses in unloaded areas.
 
 ### What to build from
 
@@ -26,15 +26,15 @@ Any block with a collision shape can be part of a craft. Density comes from the 
 | Material | Density (kg/m³) |
 |---|---|
 | Wool | 55 |
-| Planks, bamboo mosaic | 480 |
-| Logs | 650 |
+| Planks and bamboo mosaic | 380–840 (oak: 480) |
+| Logs and stems | 420–910 (oak: 650) |
 | Dirt, clay, bricks | 1,350 to 1,950 |
 | Stone, concrete, terracotta, glass | 1,900 to 2,750 |
 | Copper | 8,960 |
 | Iron / gold | 7,870 / 19,300 |
-| Anything else | 800 |
+| Unknown solid material | 800 |
 
-Slabs, stairs, fences, carpets and every other shape collide with their real `VoxelShape`, not a full cube. Uniform blocks of a hull are merged into large collider boxes of the same mass so that bodies do not catch on the seams between blocks.
+Vanilla blocks without a more precise entry use a material estimate based on their registered sound. Slabs, stairs and other partial blocks are not treated as full cubes. Fences, walls and closed gates keep the vanilla movement barrier for players and mobs, but rigid crafts touch their visible geometry. An open gate keeps its mass. Fences reconnect to their new neighbours during assembly and docking. Uniform blocks merge into larger colliders without changing the hull's mass.
 
 ### Editing an assembled craft in motion
 
@@ -46,14 +46,12 @@ A craft does not have to be turned back into blocks to change it. The block unde
 - The client tells the server which block and face it saw, and the server accepts that if the block exists and is within reach. Clicks therefore are not lost while the craft moves and the client draws it a few ticks late.
 - **Left click** breaks a block. In **creative** mode it breaks at once (every 5 ticks while held), with no drop. In **survival** hold the button: cracks follow the block, and particles fly when it is hit and when it breaks. The time depends on the block's hardness and your tool, the tool wears, and the drop follows normal harvest rules. **A hit pushes the craft** along your view direction at the point of impact.
 - **Right click with a block in hand** places it in the neighbouring cell on the face you aim at. Slabs and stairs take the top or bottom half from the aim point. The first time a block goes into a new chunk of a craft, the client creates that chunk immediately, so you need not rejoin to see it.
-- If breaking a block disconnects part of a craft, that part becomes a **craft of its own** with the same velocity and spin. The largest piece stays the main craft. When the dimension has no free cells left, the extra pieces fall apart into item drops.
+- A craft stays in one piece as long as its occupied cells touch by a face, edge or corner, even if the block shapes do not touch. If breaking a block disconnects part of a craft, that part becomes a **craft of its own** with the same velocity and spin. The largest piece stays the main craft. When the dimension has no free cells left, the extra pieces fall apart into item drops.
 - The owner or an operator can break, place and use blocks. Any block the game allows can be placed, but not into terrain, a living entity or another craft, and an ordinary world block cannot be placed inside a craft.
 
 ### Players and mobs on board
 
-A player standing on a deck presses on the craft with their weight (70 kg for a player; for mobs the mass is estimated from their size). The load acts at the point under their feet, so a light craft tips at its edge. The acceleration of footsteps relative to the deck returns to the craft as an opposite impulse: on ice a light craft rolls back when you walk forward. Jumps and landings do not yet transfer a separate impulse.
-
-If you press into the side of a craft, the craft is **pushed**: up to 0.8 of the player's weight, at the contact point. A light craft on ice moves; a heavy one on the ground does not. Mobs push the same way. Assembling or placing a block refuses to overlap another craft, because the physics would throw both out.
+Passengers are carried by the deck, but standing, walking or running into a craft does not load or push it. Deliberate hits and the Tow Staff still move it. Mobs can load and push the hull based on their size. Assembling or placing a block refuses to overlap another craft.
 
 On slanted decks you walk along the surface without losing speed (up to about 60°), step up low ledges (up to 0.6 m), and do not slide down a slope while standing. Going down you stay attached to the surface. Blocks do not bounce when they fall (only slime is elastic); the solver is tuned so that after a 70 m/s impact the residual bounce is under 0.5 m/s. If the physics stops because of an error it restarts up to five times (operators get a message) without losing crafts or their blocks.
 
@@ -92,10 +90,16 @@ overrides = ["minecraft:packed_ice=0.015", "minecraft:oak_planks=0.82"]
 
 - **Units:** a block is a metre, time is in seconds, mass in kg, gravity 9.81 m/s². Mass and the inertia tensor come from the volumes and densities of the parts, and the centre of mass need not coincide with the visual centre. Densities are estimates of the materials.
 - **Contacts:** the world and crafts use the blocks' `VoxelShape`s, including slabs and stairs. Voids are not filled by a common shell. In a merged hull collider the friction is taken from the block under each contact point and not averaged over the deck; different restitution stays with separate colliders. A contact is predicted over the path of one substep, so a body stops at a surface: a cube at 80 m/s enters a wall by 3 cm. Exact motion checking (CCD) turns on when a body travels more than its half-thickness in a substep. A face covered by a neighbouring box gives no contact, so a hull does not catch on the seams of terrain and decks.
-- **People, mobs and drops:** obstacles are tested against the rotated shapes of the hull. You can stand on a deck and walk through real openings. The weight of a standing player or mob, and the reaction to their step, are applied to the hull at the support point. A dropped item is carried by the deck but puts no such load on it. At very sharp turns the carrying between ticks stays approximate.
-- **Air:** pressure grows with the square of the relative speed. Covered faces and covered parts of faces get no external force. This is a flat-plate drag model, not a simulation of air vortices.
-- **Water:** the engine intersects the rotated colliders with the filled part of the water cells. The volume and centre of the intersection give the buoyancy force `rho*g*V` and its moment. For a rotating box the drag is computed at several points of the submerged part, so water also brakes rotation about a fixed centre. Level and current come from Minecraft; this is an approximate drag model without waves or filling of cavities.
-- **Integration:** a game tick is `0.05 s`. For fast collisions, loads and water the engine uses four substeps of `0.0125 s`. If all active bodies move slowly on dry support with no extra load, the solver may take a single contact step. Sleeping bodies wake from a push, wind, or a change of support or water. An unloaded area and `/tick freeze` pause the simulation. Safety limits are `80 m/s` for the centre of mass and for any point of the hull, and `30 rad/s`: a large hull rotates slower so its edge does not exceed 80 m/s. With 48 or more active bodies the work is split across up to eight cores, leaving one for the game. A large group of touching bodies is solved by several threads at once: contacts that share no body run in parallel, and the solver stops at the same tolerance as on one thread.
+- **People, mobs and drops:** obstacles are tested against the rotated hull. Only mobs, not players or drops, apply their weight and footsteps at the support point. At sharp turns the carrying between ticks is approximate.
+- **Air:** pressure grows with the square of the relative speed, and tangential flow adds surface drag. Faces covered by neighbouring blocks are excluded. Add-ons can define wings and control surfaces with lift, drag and a smooth post-stall curve. This is not a flow simulation.
+- **Water:** the submerged volume and its centre give the buoyancy force `rho*g*V` and its moment. Sealed interior air adds displacement without adding collision shapes or drag on the air itself. Breaching a sealed hull removes that extra displacement. Sealing is tested on block cells, not every crack in a partial shape. The model does not simulate progressive flooding, ballast or waves.
+- **Integration:** a game tick is `0.05 s`. For fast collisions, loads and water the engine uses four substeps of `0.0125 s`. If all active bodies move slowly on dry support with no extra load, the solver may take a single contact step. Sleeping bodies wake from a push, wind, or a change of support or water. An unloaded area and `/tick freeze` pause the simulation. Safety limits are `80 m/s` for the centre of mass and for any point of the hull, and `30 rad/s`: a large hull rotates slower so its edge does not exceed 80 m/s. With 48 or more active bodies, work can be split across up to eight workers, leaving two cores for the game by default.
+- **Off the server tick:** physics computes on a worker; the server applies completed poses. If a step is late, the tick waits at most 15 ms at that point, then keeps the last pose until the step is ready. Immediate edits or API impulses can still wait for the in-flight step. Use `-Daerolith.syncPhysics=true` to wait for every step before the server tick continues.
+- **Solver budget:** if an engine step exceeds 35 ms, the next one gets fewer contact sweeps, down to 16 per run, and gets them back when there is headroom. This is a quality/work trade-off under load, not a hard limit on tick time. Set `AEROLITH_TICK_BUDGET_MS=0` to disable it or `AEROLITH_THREADS=1` to run the solver without a worker pool.
+
+### Add-on API
+
+`dev.aerolith.api` exposes craft assembly, queries, editing, impulses and flight controls via `AerolithApi` and `CraftHandle`. Use them on the thread that owns the level. Use `AerolithMaterials` during common setup to define density, friction, sealing or aerodynamic behavior. Thrusters and flight surfaces are available to add-ons; they do not add vanilla items or controls. Post-step listeners run on the server thread after a completed step is applied, not on every server tick when physics is late.
 
 ## Craft blocks are real blocks
 
@@ -124,13 +128,13 @@ On a loaded area an operator can create rafts with `/aerolith spawn <count> <x> 
 
 On an empty flat area **in a test world** take a baseline: run `/aerolith perf reset`, wait 15 seconds, then run `/aerolith perf`. Without changing the simulation distance or position, run `/aerolith bench 16 16 300`: 16 temporary rafts of 16×16 over 300 measured ticks. Add `water` at the end to pour water **inside** the rafts. Do not leave the area during the run. The commands need operator rights; the test rafts are removed afterwards.
 
-- In the report `server.tick` is the server tick time (the budget is **50 ms** at 20 TPS), `server.native-step` is the Rust physics step including the JNI call, and `server.terrain` is the update of world colliders and water. These times are nested, not additive. Look at `n`, `avg` and `worst` separately for the fall and for the last third, when the rafts have usually come to rest. The synchronous creation of rafts is shown separately as `Spawn`.
+- In the report `server.tick` measures the server tick (budget: **50 ms** at 20 TPS); `server.native-step` measures the physics worker, not additional time on the server tick. `server.late` counts the ticks that continued without a new pose, and `server.terrain` measures collider and water updates. Look at `n`, `avg` and `worst` separately for the fall and at rest. Synchronous creation is shown as `Spawn`.
 - `/aerolithperf` measures the CPU time of preparing the crafts for drawing, not FPS and not GPU time. It prints and resets only client-side measurements.
 - `AEROLITH_BENCH=1 ./gradlew runGameTestServer` runs four scenarios without a client, including one 60×60 raft. The results are in the server log. `AEROLITH_PROFILE=1` at server start enables detailed Rust engine timings on stderr; leave it off when comparing ordinary performance.
 - To measure the Rust side alone: `cargo test --release --locked --manifest-path native/Cargo.toml bench_rafts -- --ignored --nocapture`.
 - For dense active contacts between one-block rafts, compile `tools/CubeRaftsBench.java` against the mod JAR and run it with JDK 25:
   ```sh
-  jar=build/libs/aerolith-0.4.8.jar
+  jar=build/libs/aerolith-0.4.9.jar
   javac -proc:none -cp "$jar" -d build/cube-bench tools/CubeRaftsBench.java
   java --enable-native-access=ALL-UNNAMED -cp "build/cube-bench:$jar" dev.aerolith.CubeRaftsBench 80 128 256 512
   ```

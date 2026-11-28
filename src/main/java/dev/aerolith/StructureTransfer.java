@@ -180,7 +180,7 @@ final class StructureTransfer {
         Plots.write(plot, origin, moved);
         craft.start(Vec3.atCenterOf(anchor), player.getUUID(), id, origin, chunks);
         // Discarding the craft clears the plot again, so a failure here leaves nothing behind.
-        if (!level.addFreshEntity(craft) || !physics.bind(craft) || !replace(level, removals, null)) {
+        if (!level.addFreshEntity(craft) || !physics.bind(craft) || !replace(level, removals, null, craft)) {
             craft.discard();
             AssemblerItem.message(player, "failed");
             return null;
@@ -193,6 +193,7 @@ final class StructureTransfer {
 
     /** A craft made straight from blocks, without taking them from the world; for tests and tools. */
     static CraftEntity create(ServerLevel level, List<CraftBlock> blocks, Vec3 origin, java.util.UUID owner) {
+        if (blocks.size() > Hull.MAX_BLOCKS || blocks.stream().noneMatch(b -> CraftEntity.solid(b.state()))) return null;
         ServerLevel plot = Plots.level(level.getServer());
         WorldPhysics physics = WorldPhysics.of(level);
         CraftEntity craft = Aerolith.CRAFT.get().create(level, net.minecraft.world.entity.EntitySpawnReason.TRIGGERED);
@@ -249,9 +250,7 @@ final class StructureTransfer {
             if (!accessible(level, player, pos)) return false;
             BlockState prior = level.getBlockState(pos);
             BlockState restored = cell.getValue().rotate(rotation);
-            if (!prior.isAir() || Materials.boxes(restored).stream().anyMatch(box ->
-                    !level.getEntities(craft, box.move(pos).deflate(0.001),
-                            e -> !e.isSpectator() && (e instanceof LivingEntity || e instanceof CraftEntity)).isEmpty())) {
+            if (!prior.isAir() || !Materials.fenceLike(restored) && obstructed(level, craft, pos, restored)) {
                 AssemblerItem.at(player, "obstructed", pos);
                 return false;
             }
@@ -262,7 +261,7 @@ final class StructureTransfer {
         boolean placed;
         docking = true;
         try {
-            placed = !placements.isEmpty() && replace(level, placements, player);
+            placed = !placements.isEmpty() && replace(level, placements, player, craft);
         } finally {
             docking = false;
         }
@@ -319,7 +318,14 @@ final class StructureTransfer {
         }
     }
 
-    private static boolean replace(ServerLevel level, List<Change> plan, ServerPlayer placing) {
+    private static boolean obstructed(ServerLevel level, CraftEntity craft, BlockPos pos, BlockState placed) {
+        List<AABB> shapes = Materials.entityBoxes(placed);
+        if (shapes.isEmpty()) shapes = Materials.boxes(placed);
+        return shapes.stream().anyMatch(box -> !level.getEntities(craft, box.move(pos).deflate(0.001),
+                entity -> !entity.isSpectator() && (entity instanceof LivingEntity || entity instanceof CraftEntity)).isEmpty());
+    }
+
+    private static boolean replace(ServerLevel level, List<Change> plan, ServerPlayer placing, CraftEntity craft) {
         if (level.captureBlockSnapshots) return false;
         int written = 0;
         boolean committed = false;
@@ -338,6 +344,21 @@ final class StructureTransfer {
                 written++;
             }
             if (placing != null) {
+                List<Integer> fences = new ArrayList<>();
+                for (int i = 0; i < plan.size(); i++) if (Materials.fenceLike(plan.get(i).after)) fences.add(i);
+                fences.sort(Comparator.<Integer>comparingInt(i -> plan.get(i).pos.getY()).reversed());
+                for (int i : fences) {
+                    Change change = plan.get(i);
+                    BlockState connected = Plots.connectedFenceState(level, change.pos, change.after);
+                    if (obstructed(level, craft, change.pos, connected)) {
+                        AssemblerItem.at(placing, "obstructed", change.pos);
+                        return false;
+                    }
+                    if (connected != change.after) {
+                        if (!level.setBlock(change.pos, connected, QUIET)) return false;
+                        plan.set(i, new Change(change.pos, change.before, connected, change.beforeEntity, change.afterEntity));
+                    }
+                }
                 for (BlockSnapshot snapshot : checkpoints) {
                     BlockState against = level.getBlockState(snapshot.getPos().below());
                     if (NeoForge.EVENT_BUS.post(new BlockEvent.EntityPlaceEvent(snapshot, against, placing)).isCanceled()) return false;
@@ -372,7 +393,7 @@ final class StructureTransfer {
 
     private static void notifyNeighbors(ServerLevel level, List<Change> plan) {
         for (Change change : plan) {
-            level.markAndNotifyBlock(change.pos, level.getChunkAt(change.pos), change.before, change.after, Block.UPDATE_NEIGHBORS, 512);
+            level.markAndNotifyBlock(change.pos, level.getChunkAt(change.pos), change.before, level.getBlockState(change.pos), Block.UPDATE_NEIGHBORS, 512);
         }
     }
 }

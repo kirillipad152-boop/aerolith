@@ -13,6 +13,7 @@ import org.joml.Quaternionf;
 
 /**
  * Public handle for inspecting, editing, and controlling an assembled Aerolith {@link CraftEntity}.
+ * Use on the thread that owns the level. Flight controls take effect on the next physics step.
  */
 public interface CraftHandle {
     int id();
@@ -73,7 +74,7 @@ public interface CraftHandle {
     /** Applies a world-space impulse (N·s) at a world-space point (server-only). */
     boolean applyImpulseAt(Vec3 impulse, Vec3 worldPoint);
 
-    /** Queues a tick-distributed load impulse (N·s) at a world-space point (server-only). */
+    /** Queues an impulse (N·s) at a world-space point before the next physics step (server-only). */
     boolean queueLoad(Vec3 impulse, Vec3 worldPoint);
 
     /** Sets engine throttle in {@code [0.0, 1.0]} (server-only). */

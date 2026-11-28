@@ -2008,6 +2008,24 @@ fn lowered_flaps_add_lift_and_drag_and_do_not_stall_the_wing_sooner() {
 }
 
 #[test]
+fn the_solver_is_held_to_the_tick_budget_and_let_go_again() {
+    let budget = 0.035;
+    let mut sweeps = MAX_ITERATIONS;
+    for _ in 0..40 {
+        let next = next_sweeps(sweeps, 0.150, budget);
+        assert!(next < sweeps || next == MIN_ITERATIONS);
+        sweeps = next;
+    }
+    assert_eq!(sweeps, MIN_ITERATIONS);
+    assert_eq!(next_sweeps(sweeps, 0.033, budget), sweeps);
+    for _ in 0..200 {
+        sweeps = next_sweeps(sweeps, 0.010, budget);
+    }
+    assert_eq!(sweeps, MAX_ITERATIONS);
+    assert_eq!(next_sweeps(MIN_ITERATIONS, 1.0, 0.0), MAX_ITERATIONS);
+}
+
+#[test]
 fn sealed_cavity_buoyancy_floats_heavy_shell_without_interior_drag() {
     let mut water = Vec::new();
     for x in -4..=4 {
@@ -2017,9 +2035,7 @@ fn sealed_cavity_buoyancy_floats_heavy_shell_without_interior_drag() {
             }
         }
     }
-    // 5x5x5 outer shell of 1600 kg/m³ enclosing a 3x3x3 sealed interior air cavity (27 m³):
-    // solid volume = 98 m³ (mass = 156,800 kg). Unsealed displaces <= 98 t and sinks;
-    // sealed displaces 125 t * g > 156.8? With density = 1200: solid = 117.6 t < 125 t (floats) > 98 t (sinks!).
+    // The 117.6 t shell can displace 125 t of water when sealed and only 98 t when breached.
     let mut boxes = Vec::new();
     let mut masses = Vec::new();
     for x in -2_i32..=2 {

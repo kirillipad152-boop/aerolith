@@ -3,7 +3,16 @@ package dev.aerolith;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
+import com.google.common.util.concurrent.Uninterruptibles;
+import dev.aerolith.api.AerolithEvents;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
@@ -35,6 +44,18 @@ public final class WorldPhysics {
     private final Map<CraftEntity, Body> crafts = new LinkedHashMap<>();
     private final Long2ObjectOpenHashMap<Body> bodies = new Long2ObjectOpenHashMap<>();
     private long world;
+    private static final ExecutorService STEPPER = Executors.newCachedThreadPool(task -> {
+        Thread thread = new Thread(task, "aerolith-physics-step");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private static final boolean SYNC = Boolean.getBoolean("aerolith.syncPhysics");
+    private static final long GRACE_MS = 15;
+    /** The worker owns the native world during a step; Java craft state is still owned by the server thread. */
+    private Future<double[]> flight;
+    private double[] landed;
+    /** Test-only delay for this dimension's next few steps. */
+    long testStepDelayMs;
     private int awake;
     private boolean failed;
     private Vec3 wind = Vec3.ZERO;
@@ -45,6 +66,7 @@ public final class WorldPhysics {
         boolean active = true;
         /** At rest in the engine: nothing about it can change until something outside touches it. */
         boolean asleep;
+        boolean controlsDirty;
         long checkAt;
         Terrain.Range ground;
         Grab grab;
@@ -91,8 +113,12 @@ public final class WorldPhysics {
 
     static void onJoin(EntityJoinLevelEvent event) {
         if (event.getLevel() instanceof ServerLevel level && event.getEntity() instanceof CraftEntity craft) {
-            of(level).crafts.putIfAbsent(craft, new Body(craft));
+            of(level).track(craft);
         }
+    }
+
+    void track(CraftEntity craft) {
+        crafts.computeIfAbsent(craft, Body::new);
     }
 
     static void onLeave(EntityLeaveLevelEvent event) {
@@ -183,6 +209,7 @@ public final class WorldPhysics {
 
     private void attach(CraftEntity craft, Body body) {
         if (body.id == 0) {
+            collectStep();
             Hull hull = craft.hull();
             Hull.Colliders geometry = hull.colliders(materials);
             body.id = NativePhysics.addBodyWithCavities(world, craft.nativeState(), geometry.boxes(),
@@ -191,11 +218,8 @@ public final class WorldPhysics {
             body.asleep = false;
             body.active = !craft.anchored();
             if (!body.active) NativePhysics.setActive(world, body.id, false);
-            if (craft.throttle() != 0.0) NativePhysics.setThrottle(world, body.id, craft.throttle());
-            if (craft.flaps() != 0.0) NativePhysics.setFlaps(world, body.id, craft.flaps());
-            if (craft.controlPitch() != 0.0 || craft.controlYaw() != 0.0 || craft.controlRoll() != 0.0) {
-                NativePhysics.setControls(world, body.id, craft.controlPitch(), craft.controlYaw(), craft.controlRoll());
-            }
+            body.controlsDirty = craft.throttle() != 0.0 || craft.flaps() != 0.0
+                    || craft.controlPitch() != 0.0 || craft.controlYaw() != 0.0 || craft.controlRoll() != 0.0;
         }
     }
 
@@ -215,6 +239,7 @@ public final class WorldPhysics {
     boolean impulseAt(CraftEntity craft, Vec3 impulse, Vec3 point) {
         Body body = crafts.get(craft);
         if (failed || world == 0 || body == null || body.id == 0 || !body.active) return false;
+        collectStep();
         NativePhysics.impulseAt(world, body.id, impulse.x, impulse.y, impulse.z, point.x, point.y, point.z);
         return true;
     }
@@ -222,6 +247,7 @@ public final class WorldPhysics {
     boolean impulse(CraftEntity craft, Vec3 impulse) {
         Body body = crafts.get(craft);
         if (failed || world == 0 || body == null || body.id == 0 || !body.active) return false;
+        collectStep();
         NativePhysics.impulse(world, body.id, impulse.x, impulse.y, impulse.z);
         return true;
     }
@@ -229,8 +255,10 @@ public final class WorldPhysics {
     boolean wake(CraftEntity craft) {
         Body body = crafts.get(craft);
         if (failed || world == 0 || body == null || body.id == 0 || !body.active) return false;
+        collectStep();
         NativePhysics.wake(world, body.id);
         body.asleep = false;
+        body.checkAt = 0;
         return true;
     }
 
@@ -238,15 +266,9 @@ public final class WorldPhysics {
         if (!Double.isFinite(throttle) || throttle < 0.0 || throttle > 1.0) {
             throw new IllegalArgumentException("throttle must be in [0, 1]");
         }
+        boolean changed = craft.throttle() != throttle;
         craft.recordThrottle(throttle);
-        Body body = crafts.get(craft);
-        if (failed || world == 0 || body == null || body.id == 0) return false;
-        NativePhysics.setThrottle(world, body.id, throttle);
-        if (throttle > 0.0 && body.asleep && body.active) {
-            NativePhysics.wake(world, body.id);
-            body.asleep = false;
-        }
-        return true;
+        return controlsChanged(craft, changed);
     }
 
     boolean setControls(CraftEntity craft, double pitch, double yaw, double roll) {
@@ -254,22 +276,39 @@ public final class WorldPhysics {
                 || pitch < -1.0 || pitch > 1.0 || yaw < -1.0 || yaw > 1.0 || roll < -1.0 || roll > 1.0) {
             throw new IllegalArgumentException("controls must be in [-1, 1]");
         }
+        boolean changed = craft.controlPitch() != pitch || craft.controlYaw() != yaw || craft.controlRoll() != roll;
         craft.recordControls(pitch, yaw, roll);
-        Body body = crafts.get(craft);
-        if (failed || world == 0 || body == null || body.id == 0) return false;
-        NativePhysics.setControls(world, body.id, pitch, yaw, roll);
-        return true;
+        return controlsChanged(craft, changed);
     }
 
     boolean setFlaps(CraftEntity craft, double flaps) {
         if (!Double.isFinite(flaps) || flaps < 0.0 || flaps > 1.0) {
             throw new IllegalArgumentException("flaps must be in [0, 1]");
         }
+        boolean changed = craft.flaps() != flaps;
         craft.recordFlaps(flaps);
+        return controlsChanged(craft, changed);
+    }
+
+    /** Flight controls can be updated every tick by a mod without making it wait for the worker. */
+    private boolean controlsChanged(CraftEntity craft, boolean changed) {
         Body body = crafts.get(craft);
         if (failed || world == 0 || body == null || body.id == 0) return false;
-        NativePhysics.setFlaps(world, body.id, flaps);
+        body.controlsDirty |= changed;
         return true;
+    }
+
+    private void applyControls(Body body) {
+        if (!body.controlsDirty) return;
+        CraftEntity craft = body.craft;
+        NativePhysics.setThrottle(world, body.id, craft.throttle());
+        NativePhysics.setControls(world, body.id, craft.controlPitch(), craft.controlYaw(), craft.controlRoll());
+        NativePhysics.setFlaps(world, body.id, craft.flaps());
+        if (craft.throttle() > 0.0 && body.active && body.asleep) {
+            NativePhysics.wake(world, body.id);
+            body.asleep = false;
+        }
+        body.controlsDirty = false;
     }
 
     void staffInput(ServerPlayer player, TowStaffInput input) {
@@ -318,7 +357,7 @@ public final class WorldPhysics {
         }
         if (failed || body == null || body.grab != null || body.id == 0
                 || (!body.active && !craft.anchored()) || !level.isPositionEntityTicking(craft.blockPosition())
-                || craft.isVehicle() || craft.loads.supports(player)) {
+                || craft.isVehicle() || HullCollisions.standsOn(craft, player)) {
             AssemblerItem.message(player, "staff_unavailable");
             return;
         }
@@ -359,7 +398,7 @@ public final class WorldPhysics {
         ServerPlayer player = grab.player;
         if (!simulated || player.isRemoved() || !player.isAlive() || player.level() != level || !player.isCreative()
                 || TowStaffItem.held(player) != grab.staff
-                || !craft.canEdit(player) || player.isPassenger() || craft.isVehicle() || craft.loads.supports(player)) {
+                || !craft.canEdit(player) || player.isPassenger() || craft.isVehicle() || HullCollisions.standsOn(craft, player)) {
             release(body);
             return;
         }
@@ -387,6 +426,7 @@ public final class WorldPhysics {
     private void detach(Body body) {
         release(body);
         if (body.id != 0) {
+            collectStep();
             bodies.remove(body.id);
             if (world != 0) NativePhysics.removeBody(world, body.id);
             body.id = 0;
@@ -407,7 +447,46 @@ public final class WorldPhysics {
         if (physics != null) physics.terrain.changed(pos);
     }
 
+    /** A synchronous mutation may need this step's result later, without moving entities or invoking callbacks here. */
+    private void collectStep() {
+        if (flight == null) return;
+        long start = Perf.begin();
+        try {
+            landed = Uninterruptibles.getUninterruptibly(flight);
+        } catch (ExecutionException failure) {
+            throw new CompletionException(failure.getCause());
+        } finally {
+            flight = null;
+            Perf.end("server.wait", start);
+        }
+    }
+
+    private boolean stepReady() {
+        if (flight == null || flight.isDone()) return true;
+        long start = Perf.begin();
+        try {
+            // Let a slightly late step finish to avoid a one-tick hitch, but never wait out an overloaded step here.
+            flight.get(GRACE_MS, TimeUnit.MILLISECONDS);
+            return true;
+        } catch (TimeoutException late) {
+            return false;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (ExecutionException failed) {
+            return true; // collectStep propagates it.
+        } finally {
+            Perf.end("server.grace", start);
+        }
+    }
+
     private void tick() {
+        if (!stepReady()) {
+            Perf.end("server.late", Perf.begin());
+            return;
+        }
+        collectStep();
+        applyLanded();
         for (var it = crafts.values().iterator(); it.hasNext();) {
             Body body = it.next();
             if (body.craft.isRemoved() || level.getEntity(body.craft.getId()) != body.craft) {
@@ -435,6 +514,7 @@ public final class WorldPhysics {
                     body.asleep = false;
                 }
             }
+            if (body.id != 0) applyControls(body);
             if (body.id != 0 && body.active) {
                 craft.loads.apply(craft, world, body.id, body.asleep);
                 craft.applyPushes(world, body.id);
@@ -444,24 +524,49 @@ public final class WorldPhysics {
         long terrainStart = Perf.begin();
         terrain.sync(world);
         Perf.end("server.terrain", terrainStart);
-        awake = 0;
-        if (bodies.isEmpty()) return;
-        long stepStart = Perf.begin();
-        double[] moved = NativePhysics.step(world, wind.x, wind.y, wind.z);
-        Perf.end("server.native-step", stepStart);
+        if (bodies.isEmpty()) {
+            awake = 0;
+            return;
+        }
+        long steppingWorld = world, delay = testStepDelayMs;
+        Vec3 steppingWind = wind;
+        // Juno 0.1.0 hooks this exact submit(Callable) in tick() to apply pulls before the worker starts.
+        flight = STEPPER.submit(() -> step(steppingWorld, steppingWind, delay));
+        if (SYNC) {
+            collectStep();
+            applyLanded();
+        }
+    }
+
+    private static double[] step(long world, Vec3 wind, long delay) {
+        long start = Perf.begin();
+        try {
+            if (delay > 0) Thread.sleep(delay);
+            return NativePhysics.step(world, wind.x, wind.y, wind.z);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted during the physics step", interrupted);
+        } finally {
+            Perf.end("server.native-step", start);
+        }
+    }
+
+    private void applyLanded() {
+        double[] moved = landed;
+        if (moved == null) return;
+        landed = null;
+        long now = level.getGameTime();
         awake = moved.length / NativePhysics.RECORD;
         long applyStart = Perf.begin();
         for (int i = 0; i < moved.length; i += NativePhysics.RECORD) {
             Body body = bodies.get((long) moved[i]);
-            if (body == null) continue;
+            if (body == null || body.craft.isRemoved()) continue;
             body.asleep = moved[i + NativePhysics.RECORD - 1] != 0;
             body.checkAt = now + REST_CHECK_TICKS;
             body.craft.applyNative(moved, i + 1);
         }
         Perf.end("server.apply", applyStart);
-        if (dev.aerolith.api.AerolithEvents.hasPostStepListeners()) {
-            InternalApi.notifyPostStep(level);
-        }
+        AerolithEvents.dispatchPostStep(level);
     }
 
     /** Native COM speed limit (80 m/s × 0.05 s), plus clearance for terrain shapes extending outside their block. */
@@ -482,8 +587,7 @@ public final class WorldPhysics {
         double minZ = Math.max(box.minZ, c.z - r), maxZ = Math.min(box.maxZ, c.z + r);
         WorldBorder border = level.getWorldBorder();
         if (minX < border.getMinX() || maxX > border.getMaxX() || minZ < border.getMinZ() || maxZ > border.getMaxZ()) return false;
-        // Terrain tiles are clipped vertically below; a wide raft near bedrock must not be frozen by its horizontal reach.
-        if (c.y < level.getMinY() - 24 || c.y > level.getMaxY() + 129) return false;
+        // Beyond build height there is no terrain to claim, not a wall that stops physics.
         int x1 = Mth.floor(minX), x2 = Mth.floor(maxX), z1 = Mth.floor(minZ), z2 = Mth.floor(maxZ);
         for (int cz = z1 >> 4; cz <= z2 >> 4; cz++) {
             for (int cx = x1 >> 4; cx <= x2 >> 4; cx++) {
@@ -547,6 +651,12 @@ public final class WorldPhysics {
     }
 
     private void close() {
+        try {
+            collectStep();
+        } catch (CompletionException ignored) {
+            // The world is being discarded; a failed step has no pose to keep.
+        }
+        landed = null;
         crafts.values().forEach(WorldPhysics::release);
         if (world != 0) {
             try {

@@ -19,6 +19,7 @@ import net.minecraft.world.phys.Vec3;
 
 /**
  * Primary public entry point for external mods integrating with Aerolith physics crafts.
+ * Call level operations (including queries) on the thread that owns the level.
  */
 public final class AerolithApi {
     private AerolithApi() {}

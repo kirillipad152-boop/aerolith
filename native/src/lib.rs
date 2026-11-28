@@ -61,6 +61,36 @@ const CALM_SPEED: f64 = 1.0;
 /// many times. A light body under a thousand times its weight takes a few dozen, most take one.
 const CONTACT_TOLERANCE: f64 = 0.003;
 const MAX_ITERATIONS: usize = 200;
+/// Keep enough sweeps for a decent contact solve even when the engine is overloaded.
+const MIN_ITERATIONS: usize = 16;
+static TICK_BUDGET: LazyLock<f64> = LazyLock::new(|| {
+    std::env::var("AEROLITH_TICK_BUDGET_MS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|ms| ms.is_finite())
+        .map_or(0.035, |ms| (ms / 1000.0).clamp(0.0, 10.0))
+});
+
+fn next_sweeps(sweeps: usize, spent: f64, budget: f64) -> usize {
+    if budget == 0.0 {
+        MAX_ITERATIONS
+    } else if spent > budget {
+        (sweeps - sweeps / 4).max(MIN_ITERATIONS)
+    } else if spent < budget * 0.7 {
+        (sweeps + sweeps / 8 + 1).min(MAX_ITERATIONS)
+    } else {
+        sweeps
+    }
+}
+
+struct Sweeps(usize);
+
+impl Default for Sweeps {
+    fn default() -> Self {
+        Self(MAX_ITERATIONS)
+    }
+}
+
 /// The deepest a resting contact is pressed in by what it carries, in metres.
 const CONTACT_SAG: f64 = 0.002;
 /// Fewer awake bodies than this are faster done by one thread than handed around.
@@ -239,11 +269,20 @@ struct Profile {
     wakes: u32,
 }
 
-/// Shared by all worlds, and one core is left for the game.
+/// Shared by all worlds; leave cores for both the server tick and the client render thread.
 static WORKERS: LazyLock<Option<ThreadPool>> = LazyLock::new(|| {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, 8));
+    let threads = std::env::var("AEROLITH_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or_else(
+            || std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(2).clamp(1, 8)),
+            |n| n.clamp(1, 8),
+        );
+    if threads == 1 {
+        return None;
+    }
     ThreadPoolBuilder::new()
-        .num_threads(threads.min(8))
+        .num_threads(threads)
         .thread_name(|i| format!("aerolith-physics-{i}"))
         .build()
         .ok()
@@ -269,6 +308,7 @@ fn with_workers(bodies: usize, work: impl FnOnce() + Send) {
 #[derive(Default)]
 struct World {
     profile: Profile,
+    sweeps: Sweeps,
     /// Bodies or colliders were added, removed or replaced since the last tick, so the engine has to look at them once.
     dirty: bool,
     crafts: Crafts,
@@ -704,6 +744,7 @@ impl World {
                 self.profile.wakes += 1;
             }
         }
+        let tick_start = std::time::Instant::now();
         let substeps = if self.calm(wind) { 1 } else { SUBSTEPS };
         let dt = TICK / substeps as f64;
         let params = IntegrationParameters {
@@ -712,7 +753,7 @@ impl World {
                 .unwrap_or(NonZeroUsize::MIN),
             num_internal_pgs_iterations: 1,
             num_internal_stabilization_iterations: 1,
-            max_internal_iterations: MAX_ITERATIONS,
+            max_internal_iterations: self.sweeps.0,
             internal_velocity_tolerance: CONTACT_TOLERANCE,
             normalized_contact_sag: CONTACT_SAG,
             max_ccd_substeps: 1,
@@ -788,6 +829,7 @@ impl World {
                 mark = std::time::Instant::now();
             }
         }
+        self.sweeps.0 = next_sweeps(self.sweeps.0, tick_start.elapsed().as_secs_f64(), *TICK_BUDGET);
         self.water.forget_changes();
         self.crafts
             .as_mut_slice()

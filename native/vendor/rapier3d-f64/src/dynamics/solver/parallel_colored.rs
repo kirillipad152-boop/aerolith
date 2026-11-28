@@ -11,6 +11,8 @@ use crate::math::{Real, SIMD_WIDTH};
 pub(crate) const INTRA_ISLAND_MIN_MANIFOLDS: usize = 32;
 pub(crate) const MAX_WORKERS: usize = 16;
 const MAX_COLORS: usize = 128;
+const SPINS: u32 = 2000;
+const YIELDS: u32 = 200;
 
 /// Guards `PhysicsPipeline` so at most one fixed-team barrier runs at a time in the process.
 pub(crate) static INTRA_ISLAND_LOCK: AtomicBool = AtomicBool::new(false);
@@ -554,11 +556,20 @@ impl<S> TeamSync<S> {
             self.arrived.0.store(0, Ordering::Relaxed);
             self.release_gen.0.store(next_gen, Ordering::Release);
         } else {
+            // Give the core back if the worker we need is waiting to be scheduled.
+            let mut waited = 0;
             while self.release_gen.0.load(Ordering::Acquire) != next_gen {
                 if self.aborted.load(Ordering::Relaxed) {
                     return;
                 }
-                std::hint::spin_loop();
+                waited += 1;
+                if waited < SPINS {
+                    std::hint::spin_loop();
+                } else if waited < SPINS + YIELDS {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(30));
+                }
             }
         }
     }

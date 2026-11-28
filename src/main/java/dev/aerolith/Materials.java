@@ -6,17 +6,25 @@ import java.util.concurrent.ConcurrentHashMap;
 
 import javax.annotation.Nullable;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.FenceBlock;
+import net.minecraft.world.level.block.FenceGateBlock;
 import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.SlabBlock;
+import net.minecraft.world.level.block.SoundType;
 import net.minecraft.world.level.block.StairBlock;
+import net.minecraft.world.level.block.WallBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.BooleanOp;
+import net.minecraft.world.phys.shapes.Shapes;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 final class Materials {
     enum Surface {
@@ -310,13 +318,57 @@ final class Materials {
     );
 
     private static final ConcurrentHashMap<Block, CustomProperties> CUSTOM = new ConcurrentHashMap<>();
+    // The registered sounds group most other vanilla blocks by material. Explicit densities take precedence.
+    private static final Map<SoundType, Double> MATERIAL_DENSITY = Map.ofEntries(
+            Map.entry(SoundType.WOOD, 480.0), Map.entry(SoundType.NETHER_WOOD, 480.0),
+            Map.entry(SoundType.CHERRY_WOOD, 560.0), Map.entry(SoundType.BAMBOO_WOOD, 380.0),
+            Map.entry(SoundType.SHELF, 480.0), Map.entry(SoundType.LADDER, 480.0),
+            Map.entry(SoundType.STONE, 2450.0), Map.entry(SoundType.NETHERRACK, 2100.0),
+            Map.entry(SoundType.NETHER_BRICKS, 2150.0), Map.entry(SoundType.CALCITE, 2710.0),
+            Map.entry(SoundType.DEEPSLATE, 2750.0), Map.entry(SoundType.POLISHED_DEEPSLATE, 2750.0),
+            Map.entry(SoundType.DEEPSLATE_BRICKS, 2670.0), Map.entry(SoundType.DEEPSLATE_TILES, 2700.0),
+            Map.entry(SoundType.TUFF, 1850.0), Map.entry(SoundType.TUFF_BRICKS, 1900.0),
+            Map.entry(SoundType.POLISHED_TUFF, 1900.0), Map.entry(SoundType.DRIPSTONE_BLOCK, 2550.0),
+            Map.entry(SoundType.POINTED_DRIPSTONE, 2550.0), Map.entry(SoundType.AMETHYST, 2650.0),
+            Map.entry(SoundType.METAL, 7870.0), Map.entry(SoundType.IRON, 7870.0),
+            Map.entry(SoundType.CHAIN, 7870.0), Map.entry(SoundType.ANVIL, 7200.0),
+            Map.entry(SoundType.COPPER, 8960.0), Map.entry(SoundType.COPPER_GRATE, 3200.0),
+            Map.entry(SoundType.COPPER_BULB, 8960.0), Map.entry(SoundType.NETHERITE_BLOCK, 22400.0),
+            Map.entry(SoundType.GLASS, 2500.0), Map.entry(SoundType.WOOL, 55.0),
+            Map.entry(SoundType.SAND, 1600.0), Map.entry(SoundType.SUSPICIOUS_SAND, 1600.0),
+            Map.entry(SoundType.GRAVEL, 1750.0), Map.entry(SoundType.SUSPICIOUS_GRAVEL, 1750.0),
+            Map.entry(SoundType.SNOW, 450.0), Map.entry(SoundType.ROOTED_DIRT, 1320.0),
+            Map.entry(SoundType.MUD, 1600.0), Map.entry(SoundType.PACKED_MUD, 1550.0), Map.entry(SoundType.MUD_BRICKS, 1650.0),
+            Map.entry(SoundType.SOUL_SAND, 1450.0), Map.entry(SoundType.SOUL_SOIL, 1450.0),
+            Map.entry(SoundType.MOSS, 260.0), Map.entry(SoundType.MOSS_CARPET, 260.0),
+            Map.entry(SoundType.SPONGE, 120.0), Map.entry(SoundType.WET_SPONGE, 1050.0),
+            Map.entry(SoundType.HONEY_BLOCK, 1420.0), Map.entry(SoundType.BONE_BLOCK, 1900.0),
+            Map.entry(SoundType.RESIN, 1150.0), Map.entry(SoundType.RESIN_BRICKS, 1600.0),
+            Map.entry(SoundType.CORAL_BLOCK, 1400.0), Map.entry(SoundType.DECORATED_POT, 900.0),
+            Map.entry(SoundType.CANDLE, 900.0), Map.entry(SoundType.STRAW_BED, 180.0),
+            Map.entry(SoundType.WART_BLOCK, 450.0), Map.entry(SoundType.SCULK, 350.0),
+            Map.entry(SoundType.FROGLIGHT, 700.0), Map.entry(SoundType.SHROOMLIGHT, 550.0),
+            Map.entry(SoundType.SULFUR, 2000.0), Map.entry(SoundType.POTENT_SULFUR, 2100.0),
+            Map.entry(SoundType.SULFUR_SPIKE, 2000.0), Map.entry(SoundType.CINNABAR, 6000.0)
+    );
+
+    // Rigid contacts use the model; vanilla movement also adds an invisible barrier over it.
+    private static final VoxelShape FENCE_POST = Block.column(4, 0, 16);
+    private static final VoxelShape FENCE_RAIL_HEIGHTS = Shapes.or(Block.box(0, 6, 0, 16, 9, 16), Block.box(0, 12, 0, 16, 15, 16));
+    private static final VoxelShape GATE_POSTS = Shapes.or(Block.box(0, 5, 7, 2, 16, 9), Block.box(14, 5, 7, 16, 16, 9));
+    private static final Map<Direction, VoxelShape> GATE_CLOSED = Shapes.rotateHorizontal(Shapes.or(GATE_POSTS,
+            Block.box(6, 6, 7, 10, 15, 9), Block.box(2, 6, 7, 14, 9, 9), Block.box(2, 12, 7, 14, 15, 9)));
+    private static final Map<Direction, VoxelShape> GATE_OPEN = Shapes.rotateHorizontal(Shapes.or(GATE_POSTS,
+            Block.box(0, 6, 13, 2, 15, 15), Block.box(14, 6, 13, 16, 15, 15),
+            Block.box(0, 6, 9, 2, 9, 13), Block.box(14, 6, 9, 16, 9, 13),
+            Block.box(0, 12, 9, 2, 15, 13), Block.box(14, 12, 9, 16, 15, 13)));
 
     private Materials() {}
 
     static void registerCustom(Block block, CustomProperties properties) {
         CUSTOM.put(block, properties);
         SIGNATURES.keySet().removeIf(state -> state.getBlock() == block);
-        FrictionConfig.invalidate(block);
+        FrictionConfig.invalidate();
     }
 
     @Nullable
@@ -324,6 +376,7 @@ final class Materials {
         return CUSTOM.get(block);
     }
 
+    @SuppressWarnings("deprecation") // Use the registered material sound, not a contextual sound effect.
     static double density(BlockState state) {
         Block block = state.getBlock();
         CustomProperties custom = CUSTOM.get(block);
@@ -339,7 +392,8 @@ final class Materials {
             };
         }
         if (!id.getNamespace().equals("minecraft")) return 0.0;
-        return resolveMinecraftDensity(block, path);
+        double vanilla = resolveMinecraftDensity(block, path);
+        return vanilla > 0.0 ? vanilla : MATERIAL_DENSITY.getOrDefault(state.getSoundType(), 0.0);
     }
 
     private static double resolveMinecraftDensity(Block block, String path) {
@@ -441,6 +495,7 @@ final class Materials {
             Block block,
             double density,
             List<AABB> boxes,
+            List<AABB> entityBoxes,
             List<AABB> outline,
             boolean fullBlock,
             boolean sealsCavity,
@@ -451,7 +506,9 @@ final class Materials {
 
     private static Signature signature(BlockState state) {
         return SIGNATURES.computeIfAbsent(state, s -> {
-            List<AABB> boxes = List.copyOf(computeBoxes(s));
+            VoxelShape entity = s.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+            VoxelShape physical = physicalShape(s, entity);
+            List<AABB> boxes = computeBoxes(physical);
             boolean full = boxes.size() == 1 && boxes.getFirst().getXsize() >= 1.0 - 1.0e-6
                     && boxes.getFirst().getYsize() >= 1.0 - 1.0e-6 && boxes.getFirst().getZsize() >= 1.0 - 1.0e-6;
             CustomProperties custom = CUSTOM.get(s.getBlock());
@@ -460,6 +517,7 @@ final class Materials {
                     : full && !isPorousBlock(s.getBlock());
             AeroProperty aero = custom != null ? custom.aero() : null;
             return new Signature(s.getBlock(), computeMassDensity(s), boxes,
+                    physical == entity ? boxes : computeBoxes(entity),
                     boxes.isEmpty() ? List.copyOf(computeOutline(s)) : List.of(), full, seals, aero);
         });
     }
@@ -493,7 +551,7 @@ final class Materials {
         return a == b || signature(a).equals(signature(b));
     }
 
-    /** Whether the block has a collision shape: a block without one has no mass and takes part in no contact. */
+    /** Whether the block has a physical shape for the craft solver. */
     static boolean hasCollision(BlockState state) {
         return !signature(state).boxes().isEmpty();
     }
@@ -502,9 +560,32 @@ final class Materials {
         return signature(state).boxes();
     }
 
-    private static List<AABB> computeBoxes(BlockState state) {
+    static List<AABB> entityBoxes(BlockState state) {
+        return signature(state).entityBoxes();
+    }
+
+    static boolean fenceLike(BlockState state) {
+        Class<?> type = state.getBlock().getClass();
+        return type == FenceBlock.class || type == FenceGateBlock.class || type == WallBlock.class;
+    }
+
+    private static VoxelShape physicalShape(BlockState state, VoxelShape entity) {
+        if (!fenceLike(state)) return entity;
+        return switch (state.getBlock()) {
+            case FenceBlock ignored -> Shapes.or(FENCE_POST, Shapes.join(state.getOcclusionShape(), FENCE_RAIL_HEIGHTS, BooleanOp.AND));
+            case WallBlock ignored -> state.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+            case FenceGateBlock ignored -> {
+                var shapes = state.getValue(FenceGateBlock.OPEN) ? GATE_OPEN : GATE_CLOSED;
+                VoxelShape shape = shapes.get(state.getValue(FenceGateBlock.FACING).getOpposite()); // The stock model faces south.
+                yield state.getValue(FenceGateBlock.IN_WALL) ? shape.move(0, -3.0 / 16, 0) : shape;
+            }
+            default -> entity;
+        };
+    }
+
+    private static List<AABB> computeBoxes(VoxelShape shape) {
         // Slivers thinner than the physics engine's minimum would only be rejected there.
-        return state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).toAabbs().stream()
+        return shape.toAabbs().stream()
                 .filter(b -> b.getXsize() >= 0.002 && b.getYsize() >= 0.002 && b.getZsize() >= 0.002).toList();
     }
 

@@ -15,7 +15,8 @@ public final class AerolithMaterials {
     private AerolithMaterials() {}
 
     /**
-     * Registers or updates physical properties for {@code block} and invalidates derived caches immediately.
+     * Registers physical properties for {@code block}. Prefer registering during common setup, before a world loads.
+     * An update does not rebuild existing hulls or terrain colliders.
      */
     public static void registerBlock(Block block, BlockPhysicsProperties properties) {
         Objects.requireNonNull(block, "block");

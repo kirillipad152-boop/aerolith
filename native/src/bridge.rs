@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use jni::errors::{Error as JniError, ErrorPolicy, Result as JniResult};
 use jni::objects::{JClass, JDoubleArray, JPrimitiveArray, TypeArray};
@@ -14,7 +14,7 @@ const MAX_WORLDS: usize = 64;
 #[derive(Default)]
 struct Registry {
     next: i64,
-    worlds: BTreeMap<i64, World>,
+    worlds: BTreeMap<i64, Arc<Mutex<World>>>,
 }
 
 impl Registry {
@@ -24,12 +24,6 @@ impl Registry {
             .checked_add(1)
             .ok_or(Fault::State("native handles exhausted"))?;
         Ok(self.next)
-    }
-
-    fn world(&mut self, handle: i64) -> Result<&mut World> {
-        self.worlds
-            .get_mut(&handle)
-            .ok_or(Fault::Argument("unknown world handle"))
     }
 }
 
@@ -42,7 +36,16 @@ fn registry() -> Result<MutexGuard<'static, Registry>> {
 }
 
 fn in_world<T>(id: i64, f: impl FnOnce(&mut World) -> Result<T>) -> Result<T> {
-    f(registry()?.world(id)?)
+    // The registry must not be locked for a whole step: one slow dimension would stall all others.
+    let world = registry()?
+        .worlds
+        .get(&id)
+        .cloned()
+        .ok_or(Fault::Argument("unknown world handle"))?;
+    let mut world = world
+        .lock()
+        .map_err(|_| Fault::State("native physics world is poisoned"))?;
+    f(&mut world)
 }
 
 impl From<JniError> for Fault {
@@ -120,7 +123,7 @@ pub extern "system" fn Java_dev_aerolith_NativePhysics_createWorld<'a>(
             return Err(Fault::State("native world limit reached"));
         }
         let id = registry.allocate()?;
-        registry.worlds.insert(id, World::default());
+        registry.worlds.insert(id, Arc::default());
         Ok(id)
     })
     .resolve::<JavaException>()
@@ -159,11 +162,8 @@ pub extern "system" fn Java_dev_aerolith_NativePhysics_addBody<'a>(
         let cells = read_array(env, &friction_cells, MAX_BOXES)?;
         let masses = read_array(env, &masses, 7 * MAX_PARTS)?;
         let surfaces = read_array(env, &surfaces, 8 * MAX_SURFACES)?;
-        let mut registry = registry()?;
-        let id = registry.allocate()?;
-        registry
-            .world(world)?
-            .add_body(id, &state, &boxes, &cells, &masses, &surfaces)?;
+        let id = registry()?.allocate()?;
+        in_world(world, |w| w.add_body(id, &state, &boxes, &cells, &masses, &surfaces))?;
         Ok(id)
     })
     .resolve::<JavaException>()
@@ -188,11 +188,10 @@ pub extern "system" fn Java_dev_aerolith_NativePhysics_addBodyWithCavities<'a>(
         let masses = read_array(env, &masses, 7 * MAX_PARTS)?;
         let surfaces = read_array(env, &surfaces, 8 * MAX_SURFACES)?;
         let cavities = read_array(env, &cavities, 6 * MAX_BOXES)?;
-        let mut registry = registry()?;
-        let id = registry.allocate()?;
-        registry.world(world)?.add_body_with_cavities(
-            id, &state, &boxes, &cells, &masses, &surfaces, &cavities,
-        )?;
+        let id = registry()?.allocate()?;
+        in_world(world, |w| {
+            w.add_body_with_cavities(id, &state, &boxes, &cells, &masses, &surfaces, &cavities)
+        })?;
         Ok(id)
     })
     .resolve::<JavaException>()
@@ -397,4 +396,42 @@ pub extern "system" fn Java_dev_aerolith_NativePhysics_step<'a>(
         Ok(array)
     })
     .resolve::<JavaException>()
+}
+
+#[test]
+fn one_busy_world_does_not_lock_the_rest() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let (a, b) = {
+        let mut registry = registry().unwrap();
+        let a = registry.allocate().unwrap();
+        let b = registry.allocate().unwrap();
+        registry.worlds.insert(a, Arc::default());
+        registry.worlds.insert(b, Arc::default());
+        (a, b)
+    };
+    let (entered, start) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let slow = thread::spawn(move || {
+        in_world(a, |_| {
+            entered.send(()).unwrap();
+            wait.recv().unwrap();
+            Ok(())
+        })
+        .unwrap();
+    });
+    start.recv().unwrap();
+    let (finished, done) = mpsc::channel();
+    let fast = thread::spawn(move || {
+        in_world(b, |_| Ok(())).unwrap();
+        finished.send(()).unwrap();
+    });
+    let independent = done.recv_timeout(Duration::from_secs(2)).is_ok();
+    release.send(()).unwrap();
+    slow.join().unwrap();
+    fast.join().unwrap();
+    let mut registry = registry().unwrap();
+    registry.worlds.remove(&a);
+    registry.worlds.remove(&b);
+    assert!(independent, "a busy native world blocked a different dimension");
 }

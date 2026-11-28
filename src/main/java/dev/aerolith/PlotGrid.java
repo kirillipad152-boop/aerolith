@@ -53,7 +53,9 @@ final class PlotGrid {
     }
 
     static boolean validOffset(BlockPos offset) {
-        return Math.abs(offset.getX()) <= REACH && Math.abs(offset.getY()) <= REACH && Math.abs(offset.getZ()) <= REACH;
+        return offset.getX() >= -REACH && offset.getX() <= REACH
+                && offset.getY() >= -REACH && offset.getY() <= REACH
+                && offset.getZ() >= -REACH && offset.getZ() <= REACH;
     }
 
     static Vec3 toPlot(BlockPos origin, Vec3 craftPoint) {

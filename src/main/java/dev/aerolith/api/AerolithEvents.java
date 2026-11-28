@@ -20,7 +20,7 @@ public final class AerolithEvents {
 
     @FunctionalInterface
     public interface StepListener {
-        /** Invoked after {@code level}'s native physics tick finishes applying poses. */
+        /** Invoked on the server thread after applying a completed physics step. No callback while a step is late. */
         void onPostStep(ServerLevel level);
     }
 

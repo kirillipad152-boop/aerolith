@@ -6,6 +6,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
@@ -41,7 +42,8 @@ final class FrictionConfig {
     private final Map<Identifier, Double> overrides;
     private final Map<Block, Contact> cache = new IdentityHashMap<>();
 
-    private static final List<FrictionConfig> INSTANCES = new java.util.concurrent.CopyOnWriteArrayList<>();
+    private static final AtomicInteger MATERIAL_REVISION = new AtomicInteger();
+    private int cachedRevision;
 
     FrictionConfig() {
         this(SPEC.isLoaded() ? OVERRIDES.get() : List.of());
@@ -57,14 +59,18 @@ final class FrictionConfig {
             if (override != null) values.put(override.id, override.mu);
         }
         overrides = Map.copyOf(values);
-        INSTANCES.add(this);
     }
 
-    static void invalidate(Block block) {
-        for (FrictionConfig config : INSTANCES) config.cache.remove(block);
+    static void invalidate() {
+        MATERIAL_REVISION.incrementAndGet();
     }
 
     Contact contact(BlockState state) {
+        int revision = MATERIAL_REVISION.get();
+        if (cachedRevision != revision) {
+            cache.clear();
+            cachedRevision = revision;
+        }
         return cache.computeIfAbsent(state.getBlock(), block -> {
             Materials.CustomProperties custom = Materials.custom(block);
             Materials.Surface surface = Materials.surface(state);

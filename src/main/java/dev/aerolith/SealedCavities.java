@@ -1,9 +1,9 @@
 package dev.aerolith;
 
-import java.util.Arrays;
 import java.util.List;
 
 import it.unimi.dsi.fastutil.doubles.DoubleArrayList;
+import it.unimi.dsi.fastutil.ints.IntArrayFIFOQueue;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.phys.AABB;
@@ -33,6 +33,21 @@ final class SealedCavities {
         long total = (long) nx * ny * nz;
         if (total <= 0 || total > MAX_GRID_VOXELS) return EMPTY;
 
+        // Any cavity cell needs a sealing block in both directions along each axis.
+        // Its X slice therefore needs at least four seals (±Y, ±Z), and likewise for Y and Z.
+        // This rejects, for example, long diagonals with millions of empty cells in their bounds.
+        int[] xSeals = new int[nx], ySeals = new int[ny], zSeals = new int[nz];
+        for (CraftBlock block : blocks) {
+            if (!Materials.sealsCavity(block.state())) continue;
+            BlockPos p = block.offset();
+            int x = p.getX() - minX, y = p.getY() - minY, z = p.getZ() - minZ;
+            if ((x | y | z) < 0 || x >= nx || y >= ny || z >= nz) continue;
+            xSeals[x]++;
+            ySeals[y]++;
+            zSeals[z]++;
+        }
+        if (!mayEnclose(xSeals) || !mayEnclose(ySeals) || !mayEnclose(zSeals)) return EMPTY;
+
         int n = (int) total;
         int strideY = nx * nz;
         int words = (n + 63) >>> 6;
@@ -58,7 +73,7 @@ final class SealedCavities {
         }
 
         long[] visited = new long[words];
-        IntQueue queue = new IntQueue(Math.min(n, 4096));
+        var queue = new IntArrayFIFOQueue(Math.min(n, 4096));
         seedBoundary(sealed, visited, queue, nx, ny, nz, strideY);
         floodExterior(sealed, visited, queue, nx, ny, nz, strideY);
 
@@ -106,40 +121,55 @@ final class SealedCavities {
         return out.isEmpty() ? EMPTY : new Result(out.toDoubleArray(), volume);
     }
 
-    private static void seedBoundary(long[] sealed, long[] visited, IntQueue queue, int nx, int ny, int nz, int strideY) {
+    private static boolean mayEnclose(int[] slices) {
+        for (int i = 1; i < slices.length - 1; i++) {
+            if (slices[i] >= 4) return true;
+        }
+        return false;
+    }
+
+    private static void enqueue(int idx, long[] sealed, long[] visited, IntArrayFIFOQueue queue) {
+        int word = idx >>> 6;
+        long bit = 1L << idx;
+        if (((sealed[word] | visited[word]) & bit) != 0L) return;
+        visited[word] |= bit;
+        queue.enqueue(idx);
+    }
+
+    private static void seedBoundary(long[] sealed, long[] visited, IntArrayFIFOQueue queue, int nx, int ny, int nz, int strideY) {
         for (int y = 0; y < ny; y++) {
             int yBase = y * strideY;
             if (y == 0 || y == ny - 1) {
                 for (int idx = yBase, end = yBase + strideY; idx < end; idx++) {
-                    queue.tryPush(idx, sealed, visited);
+                    enqueue(idx, sealed, visited, queue);
                 }
             } else {
                 for (int x = 0; x < nx; x++) {
-                    queue.tryPush(yBase + x, sealed, visited);
-                    queue.tryPush(yBase + (nz - 1) * nx + x, sealed, visited);
+                    enqueue(yBase + x, sealed, visited, queue);
+                    enqueue(yBase + (nz - 1) * nx + x, sealed, visited, queue);
                 }
                 for (int z = 1; z < nz - 1; z++) {
                     int row = yBase + z * nx;
-                    queue.tryPush(row, sealed, visited);
-                    queue.tryPush(row + nx - 1, sealed, visited);
+                    enqueue(row, sealed, visited, queue);
+                    enqueue(row + nx - 1, sealed, visited, queue);
                 }
             }
         }
     }
 
-    private static void floodExterior(long[] sealed, long[] visited, IntQueue queue, int nx, int ny, int nz, int strideY) {
+    private static void floodExterior(long[] sealed, long[] visited, IntArrayFIFOQueue queue, int nx, int ny, int nz, int strideY) {
         while (!queue.isEmpty()) {
-            int idx = queue.pop();
+            int idx = queue.dequeueInt();
             int y = idx / strideY;
             int rem = idx - y * strideY;
             int z = rem / nx;
             int x = rem - z * nx;
-            if (x > 0) queue.tryPush(idx - 1, sealed, visited);
-            if (x + 1 < nx) queue.tryPush(idx + 1, sealed, visited);
-            if (z > 0) queue.tryPush(idx - nx, sealed, visited);
-            if (z + 1 < nz) queue.tryPush(idx + nx, sealed, visited);
-            if (y > 0) queue.tryPush(idx - strideY, sealed, visited);
-            if (y + 1 < ny) queue.tryPush(idx + strideY, sealed, visited);
+            if (x > 0) enqueue(idx - 1, sealed, visited, queue);
+            if (x + 1 < nx) enqueue(idx + 1, sealed, visited, queue);
+            if (z > 0) enqueue(idx - nx, sealed, visited, queue);
+            if (z + 1 < nz) enqueue(idx + nx, sealed, visited, queue);
+            if (y > 0) enqueue(idx - strideY, sealed, visited, queue);
+            if (y + 1 < ny) enqueue(idx + strideY, sealed, visited, queue);
         }
     }
 
@@ -245,34 +275,5 @@ final class SealedCavities {
 
     private static void clearBit(long[] bits, int idx) {
         bits[idx >>> 6] &= ~(1L << idx);
-    }
-
-    private static final class IntQueue {
-        private int[] items;
-        private int head;
-        private int tail;
-
-        IntQueue(int initialCapacity) {
-            this.items = new int[Math.max(16, initialCapacity)];
-        }
-
-        boolean isEmpty() {
-            return head == tail;
-        }
-
-        int pop() {
-            return items[head++];
-        }
-
-        void tryPush(int idx, long[] sealed, long[] visited) {
-            int word = idx >>> 6;
-            long bit = 1L << idx;
-            if (((sealed[word] | visited[word]) & bit) != 0L) return;
-            visited[word] |= bit;
-            if (tail == items.length) {
-                items = Arrays.copyOf(items, items.length << 1);
-            }
-            items[tail++] = idx;
-        }
     }
 }

@@ -6,7 +6,6 @@ import java.util.Map;
 import java.util.UUID;
 
 import javax.annotation.Nullable;
-import dev.aerolith.api.AerolithEvents;
 import dev.aerolith.api.BlockPhysicsProperties;
 import dev.aerolith.api.CraftHandle;
 import dev.aerolith.api.CraftHit;
@@ -147,10 +146,6 @@ public final class InternalApi {
 
     public static boolean sealsCavity(BlockState state) {
         return Materials.sealsCavity(state);
-    }
-
-    static void notifyPostStep(ServerLevel level) {
-        AerolithEvents.dispatchPostStep(level);
     }
 
     private record Handle(CraftEntity entity) implements CraftHandle {
