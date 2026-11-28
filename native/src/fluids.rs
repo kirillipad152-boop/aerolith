@@ -7,12 +7,11 @@ use rapier3d_f64::parry::bounding_volume::Aabb;
 use rapier3d_f64::prelude::RigidBody;
 
 use super::*;
+use crate::environment::AIR_DENSITY;
 use submerged::{BoxFrame, OrientedBox, Polygons};
 
 mod submerged;
 
-const AIR_DENSITY: f64 = 1.225;
-const WATER_DENSITY: f64 = 1000.0;
 /// Low-speed viscous and wave-radiation water damping (equivalent velocity floor m/s) so floating rafts settle smoothly.
 const WATER_LINEAR_DRAG: f64 = 0.25;
 
@@ -422,9 +421,9 @@ pub(super) fn translation_surfaces(surfaces: &[Surface]) -> Vec<Surface> {
         .collect()
 }
 
-fn accumulate_buoyancy(samples: &[WetBox], com: Pos, force: &mut Vec3, torque: &mut Vec3) {
+fn accumulate_buoyancy(samples: &[WetBox], com: Pos, buoyancy_per_volume: Vec3, force: &mut Vec3, torque: &mut Vec3) {
     for wet in samples {
-        let buoyancy = Vec3::y() * (WATER_DENSITY * GRAVITY * wet.volume);
+        let buoyancy = buoyancy_per_volume * wet.volume;
         *force += buoyancy;
         *torque += (wet.point - com).cross(&buoyancy);
     }
@@ -434,30 +433,35 @@ pub(super) fn apply_forces(
     body: &mut RigidBody,
     craft: &Craft,
     water: &WaterGrid,
+    environment: Environment,
     wind: Vec3,
     dt: f64,
     scratch: &mut Scratch,
 ) -> Result<()> {
     let pose = *body.position();
     let com = *body.center_of_mass();
-    let mut force = -Vec3::y() * (GRAVITY * body.mass());
+    let gravity = environment.gravity_at(com.coords);
+    let water_density = environment.water_density;
+    let air_density = environment.air_density_at(com.coords);
+    let mut force = gravity * body.mass();
     let mut torque = Vec3::zeros();
     scratch.wet.clear();
     scratch.cavity_wet.clear();
-    let near_water = water.near(com.coords, craft.radius);
+    let near_water = water_density > 0. && water.near(com.coords, craft.radius);
     if near_water {
         let frame = BoxFrame::new(&pose.rotation);
         let spinning = *body.angvel() != Vec3::zeros();
         for &shape in &craft.boxes {
             water.sample_box(&pose, shape, &frame, spinning, scratch);
         }
-        accumulate_buoyancy(&scratch.wet, com, &mut force, &mut torque);
+        let buoyancy = -gravity * water_density;
+        accumulate_buoyancy(&scratch.wet, com, buoyancy, &mut force, &mut torque);
         if !craft.cavity_boxes.is_empty() {
             // Sealed interior cavities displace exterior water for Archimedes buoyancy without adding interior drag.
             for &cavity in &craft.cavity_boxes {
                 water.sample_cavity(&pose, cavity, &frame, scratch);
             }
-            accumulate_buoyancy(&scratch.cavity_wet, com, &mut force, &mut torque);
+            accumulate_buoyancy(&scratch.cavity_wet, com, buoyancy, &mut force, &mut torque);
         }
     }
     if craft.throttle > 0.0 {
@@ -509,11 +513,11 @@ pub(super) fn apply_forces(
             let area =
                 4.0 * direction.dot(&Vec3::new(h.y * h.z, h.z * h.x, h.x * h.y)) * wet_box.fraction;
             let impulse =
-                -relative * (0.5 * WATER_DENSITY * area * (speed + WATER_LINEAR_DRAG) * dt);
+                -relative * (0.5 * water_density * area * (speed + WATER_LINEAR_DRAG) * dt);
             drag.add(wet_box.point - com, relative, impulse);
         }
     }
-    if linear == wind && angular == Vec3::zeros() {
+    if air_density == 0. || (linear == wind && angular == Vec3::zeros()) {
         drag.apply(body);
         return Ok(());
     }
@@ -564,7 +568,7 @@ pub(super) fn apply_forces(
                 deflection(craft, surface, &arm),
             ),
         };
-        air.add(arm, relative, force * (surface.magnitude * dt));
+        air.add(arm, relative, force * (surface.magnitude * dt * (air_density / AIR_DENSITY)));
     }
     drag.work += air.work;
     drag.total += pose.rotation * air.total;

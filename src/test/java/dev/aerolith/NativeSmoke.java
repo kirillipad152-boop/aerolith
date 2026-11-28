@@ -37,6 +37,15 @@ final class NativeSmoke {
             if (turning.length != NativePhysics.RECORD || !(turning[5] > 0 && turning[12] > 0)) {
                 throw new AssertionError("The staff did not turn the body through the solver");
             }
+            NativePhysics.setEnvironment(world, new double[10]);
+            NativePhysics.setFlightBounds(world, -1_000, -1_000, -1_000, 1_000, 1_000, 1_000);
+            NativePhysics.setSpeedLimit(world, body, 24_000);
+            NativePhysics.setLinearVelocity(world, body, 24_000, 0, 0);
+            double[] space = NativePhysics.step(world, 0, 0, 0);
+            if (space.length != NativePhysics.RECORD || Math.abs(space[1] - 1_000) > 1e-6
+                    || Math.abs(space[2] - turning[2]) > 1e-6) {
+                throw new AssertionError("Fast vacuum flight did not respect the world's boundary");
+            }
             NativePhysics.removeBody(world, body);
             try {
                 NativePhysics.setThrottle(world, body, 0);
@@ -44,6 +53,7 @@ final class NativeSmoke {
             } catch (IllegalArgumentException expected) {
                 // Unknown handles must be rejected by JNI without dereferencing them.
             }
+            NativePhysics.setEnvironment(world, new double[] {0, 0, -9.81, 0, 0, 0, 1.225, 0, 0, 1_000});
             checkCapacity(world);
         } finally {
             NativePhysics.destroyWorld(world);

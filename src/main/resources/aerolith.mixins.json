@@ -4,7 +4,9 @@
   "package": "dev.aerolith.mixin",
   "compatibilityLevel": "JAVA_25",
   "mixins": [
+    "CraftPositionMixin",
     "CraftTrackingMixin",
+    "CraftVehicleMixin",
     "DistanceManagerPlotMixin",
     "EntityCollisionMixin",
     "EntityFluidMixin",

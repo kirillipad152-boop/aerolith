@@ -6,6 +6,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
+import dev.aerolith.api.FlightEnvironment;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.Vec3;
 
@@ -14,7 +16,6 @@ import net.minecraft.world.phys.Vec3;
  */
 final class CraftLoads {
     private static final double DT = 0.05;
-    private static final double GRAVITY = 9.81;
     private static final double LIVING_DENSITY = 108.0;
     // Walking is bounded to a few m/s per tick of relative acceleration so one lost packet cannot kick the hull.
     private static final double MAX_RELATIVE_DV = 2.0;
@@ -28,7 +29,9 @@ final class CraftLoads {
 
     /** Largest impulse per tick that something can push sideways with: its weight times a friction-like 0.8. */
     static double pushImpulse(Entity entity) {
-        return 0.8 * mass(entity) * GRAVITY * DT;
+        FlightEnvironment environment = entity.level() instanceof ServerLevel level
+                ? WorldPhysics.of(level).environment() : FlightEnvironment.NORMAL;
+        return 0.8 * mass(entity) * environment.gravityAt(entity.position()).length() * DT;
     }
 
     static double mass(Entity entity) {
@@ -36,7 +39,7 @@ final class CraftLoads {
     }
 
     /** Standing still on a craft at rest changes nothing: its weight was already carried when the craft came to rest. */
-    void apply(CraftEntity craft, long world, long body, boolean asleep) {
+    void apply(CraftEntity craft, long world, long body, boolean asleep, FlightEnvironment environment) {
         if (asleep && tracks.isEmpty() && craft.touchedAt < craft.level().getGameTime() - 2) return;
         var supported = HullCollisions.supportedMobs(craft);
         if (supported.isEmpty() && tracks.isEmpty()) return;
@@ -45,7 +48,7 @@ final class CraftLoads {
             Entity entity = support.entity();
             present.add(entity.getUUID());
             double mass = mass(entity);
-            Vec3 impulse = new Vec3(0, -mass * GRAVITY * DT, 0);
+            Vec3 impulse = environment.gravityAt(support.point()).scale(mass * DT);
 
             Vec3 local = HullCollisions.localPoint(craft, entity.position());
             Track before = tracks.get(entity.getUUID());

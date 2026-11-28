@@ -9,6 +9,7 @@ import javax.annotation.Nullable;
 import dev.aerolith.api.BlockPhysicsProperties;
 import dev.aerolith.api.CraftHandle;
 import dev.aerolith.api.CraftHit;
+import dev.aerolith.api.FlightEnvironment;
 import dev.aerolith.api.SurfacePreset;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
@@ -103,6 +104,14 @@ public final class InternalApi {
         return WorldPhysics.of(level).wind();
     }
 
+    public static void setFlightEnvironment(ServerLevel level, FlightEnvironment environment) {
+        WorldPhysics.of(level).environment(environment);
+    }
+
+    public static FlightEnvironment getFlightEnvironment(ServerLevel level) {
+        return WorldPhysics.of(level).environment();
+    }
+
     public static int craftCount(ServerLevel level) {
         return WorldPhysics.of(level).craftCount();
     }
@@ -188,6 +197,25 @@ public final class InternalApi {
 
         @Override public boolean isAnchored() { return entity.anchored(); }
         @Override public void setAnchored(boolean anchored) { entity.setAnchored(anchored); }
+
+        @Override public boolean loadsChunks() { return entity.loadsChunks(); }
+
+        @Override public boolean setLoadsChunks(boolean enabled) {
+            return entity.level() instanceof ServerLevel server && !entity.isRemoved()
+                    && WorldPhysics.of(server).setLoadsChunks(entity, enabled);
+        }
+
+        @Override public double flightSpeedLimit() { return entity.flightSpeedLimit(); }
+
+        @Override public boolean setFlightSpeedLimit(double metersPerSecond) {
+            return entity.level() instanceof ServerLevel server && !entity.isRemoved()
+                    && WorldPhysics.of(server).setSpeedLimit(entity, metersPerSecond);
+        }
+
+        @Override public boolean setLinearVelocity(Vec3 metersPerSecond) {
+            return entity.level() instanceof ServerLevel server && !entity.isRemoved()
+                    && WorldPhysics.of(server).setLinearVelocity(entity, metersPerSecond);
+        }
 
         @Override public boolean wake() {
             return entity.level() instanceof ServerLevel server && WorldPhysics.of(server).wake(entity);

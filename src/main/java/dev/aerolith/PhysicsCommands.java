@@ -46,6 +46,8 @@ final class PhysicsCommands {
                         .then(side("x").then(side("y").then(side("z").executes(context -> spawn(context, Blocks.OAK_PLANKS.defaultBlockState()))
                         .then(Commands.argument("block", BlockStateArgument.block(event.getBuildContext()))
                                 .executes(context -> spawn(context, BlockStateArgument.getBlock(context, "block").getState()))))))))
+                .then(Commands.literal("testflight").requires(s -> Commands.LEVEL_GAMEMASTERS.check(s.permissions()))
+                        .executes(context -> FlightTest.start(context.getSource())))
                 .then(Commands.literal("perf").requires(s -> net.minecraft.commands.Commands.LEVEL_GAMEMASTERS.check(s.permissions()))
                         .executes(context -> {
                             context.getSource().sendSuccess(() -> Component.literal(Perf.report("server.")), false);

@@ -28,6 +28,11 @@ final class NativePhysics {
             double[] masses, double[] surfaces, double[] cavities);
     static native void removeBody(long world, long body);
     static native void setActive(long world, long body, boolean active);
+    // Gravity model tag, vector (acceleration or planet centre), radius, surface gravity, density, altitude, scale, water density.
+    static native void setEnvironment(long world, double[] configuration);
+    static native void setFlightBounds(long world, double minX, double minY, double minZ, double maxX, double maxY, double maxZ);
+    static native void setSpeedLimit(long world, long body, double metersPerSecond);
+    static native void setLinearVelocity(long world, long body, double vx, double vy, double vz);
     static native void setThrottle(long world, long body, double throttle);
     static native void setControls(long world, long body, double pitch, double yaw, double roll);
     // How far the flaps are down, 0 to 1.

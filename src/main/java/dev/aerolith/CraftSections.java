@@ -95,6 +95,12 @@ final class CraftSections {
         int x1 = SectionPos.blockToSectionCoord(box.maxX);
         int y1 = SectionPos.blockToSectionCoord(box.maxY);
         int z1 = SectionPos.blockToSectionCoord(box.maxZ);
+        if ((double) (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > 4096) {
+            for (CraftEntity craft : byCraft.keySet()) {
+                if (craft.getBoundingBox().intersects(box) && hit.test(craft)) return true;
+            }
+            return false;
+        }
         if (x0 == x1 && y0 == y1 && z0 == z1 && wide.isEmpty()) {
             ObjectOpenHashSet<CraftEntity> section = bySection.get(SectionPos.asLong(x0, y0, z0));
             if (section == null) return false;
@@ -137,6 +143,12 @@ final class CraftSections {
         int x1 = SectionPos.blockToSectionCoord(box.maxX);
         int y1 = SectionPos.blockToSectionCoord(box.maxY);
         int z1 = SectionPos.blockToSectionCoord(box.maxZ);
+        if ((double) (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > 4096) {
+            for (CraftEntity craft : byCraft.keySet()) {
+                if (craft.getBoundingBox().intersects(box)) visit.accept(craft);
+            }
+            return;
+        }
         if (x0 == x1 && y0 == y1 && z0 == z1 && wide.isEmpty()) {
             ObjectOpenHashSet<CraftEntity> section = bySection.get(SectionPos.asLong(x0, y0, z0));
             if (section != null) {

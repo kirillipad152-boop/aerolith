@@ -1,5 +1,7 @@
 package dev.aerolith;
 
+import static dev.aerolith.api.CraftHandle.DEFAULT_FLIGHT_SPEED;
+
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -404,6 +406,10 @@ public final class CraftEntity extends Entity {
         pendingAim.clear();
     }
 
+    boolean needsSettling() {
+        return refreshSavedFences || hullDirty || !pendingAim.isEmpty() || !changed.isEmpty();
+    }
+
     /** Applies pending block changes to the hull and tells clients about them. */
     void settle() {
         if (plotId < 0 || !(level() instanceof ServerLevel server)) return;
@@ -755,16 +761,50 @@ public final class CraftEntity extends Entity {
     /** The last game time at which a mob moved against this craft. */
     long touchedAt = Long.MIN_VALUE;
     private final List<Vec3[]> pushes = new ArrayList<>();
+    private boolean loadsChunks;
+    private double flightSpeedLimit = DEFAULT_FLIGHT_SPEED;
+
+    boolean loadsChunks() {
+        return loadsChunks;
+    }
+
+    void recordLoadsChunks(boolean enabled) {
+        loadsChunks = enabled;
+    }
+
+    double flightSpeedLimit() {
+        return flightSpeedLimit;
+    }
+
+    void recordFlightSpeedLimit(double limit) {
+        flightSpeedLimit = limit;
+    }
+
+    /** A flight craft is tracked independently of the world's chunk visibility. */
+    @Override
+    public boolean isAlwaysTicking() {
+        return !level().isClientSide();
+    }
+
+    /** The dimension saves the craft and its plot reference independently of entity region files. */
+    @Override
+    public boolean shouldBeSaved() {
+        return level().isClientSide() && super.shouldBeSaved();
+    }
 
     boolean anchored() {
         return entityData.get(ANCHORED);
     }
 
     void setAnchored(boolean anchored) {
+        boolean changed = anchored != anchored();
         entityData.set(ANCHORED, anchored);
         if (anchored) {
             Arrays.fill(motion, 7, motion.length, 0);
             pushes.clear();
+        }
+        if (changed && isAddedToLevel() && level() instanceof ServerLevel server) {
+            WorldPhysics.of(server).anchorChanged(this, anchored);
         }
     }
 
@@ -817,6 +857,8 @@ public final class CraftEntity extends Entity {
 
     /** Starts a piece that broke off {@code parent}: same pose, and each point moves as it did on the parent. */
     void inheritMotion(CraftEntity parent) {
+        loadsChunks = parent.loadsChunks;
+        flightSpeedLimit = parent.flightSpeedLimit;
         System.arraycopy(parent.motion, 3, motion, 3, 4);
         entityData.set(ROTATION, motionRotation());
         Vec3 velocity = parent.velocityAt(worldCenterOfMass());
@@ -857,6 +899,8 @@ public final class CraftEntity extends Entity {
         for (int i = 3; i < motion.length; i++) state.add(net.minecraft.nbt.DoubleTag.valueOf(motion[i]));
         tag.put("MotionSI", state);
         if (anchored()) tag.putBoolean("Anchored", true);
+        if (loadsChunks) tag.putBoolean("LoadsChunks", true);
+        if (flightSpeedLimit != DEFAULT_FLIGHT_SPEED) tag.putDouble("FlightSpeedLimit", flightSpeedLimit);
         if (owner != null) {
             tag.store("Owner", UUIDUtil.CODEC, owner);
         }
@@ -867,6 +911,9 @@ public final class CraftEntity extends Entity {
     protected void readAdditionalSaveData(ValueInput input) {
         CompoundTag tag = input.read(SAVED_FIELDS).orElseGet(CompoundTag::new);
         owner = tag.read("Owner", UUIDUtil.CODEC).orElse(null);
+        loadsChunks = tag.getBooleanOr("LoadsChunks", false);
+        double speedLimit = tag.getDoubleOr("FlightSpeedLimit", DEFAULT_FLIGHT_SPEED);
+        if (Double.isFinite(speedLimit) && speedLimit >= 0.0) flightSpeedLimit = speedLimit;
         ListTag state = tag.getListOrEmpty("MotionSI");
         if (state.size() == 10) {
             double[] saved = new double[10];
@@ -874,7 +921,9 @@ public final class CraftEntity extends Entity {
                 saved[i] = state.getDoubleOr(i, Double.NaN);
             }
             double norm = new Quaternionf((float) saved[0], (float) saved[1], (float) saved[2], (float) saved[3]).lengthSquared();
-            if (norm > 0.999 && norm < 1.001 && Arrays.stream(saved).allMatch(v -> Double.isFinite(v) && Math.abs(v) <= 80.0)) {
+            if (norm > 0.999 && norm < 1.001
+                    && Arrays.stream(saved, 4, 7).allMatch(Double::isFinite)
+                    && Arrays.stream(saved, 7, 10).allMatch(v -> Math.abs(v) <= 80.0)) {
                 System.arraycopy(saved, 0, motion, 3, saved.length);
                 entityData.set(ROTATION, motionRotation());
             }
@@ -884,7 +933,8 @@ public final class CraftEntity extends Entity {
         ServerLevel plot = Plots.level(server.getServer());
         if (plot == null) {
             unreadable = new CompoundTag();
-            for (String key : List.of("Owner", "MotionSI", "Anchored", "PlotId", "PlotOrigin", "PlotChunks", "Hull")) {
+            for (String key : List.of("Owner", "MotionSI", "Anchored", "LoadsChunks", "FlightSpeedLimit",
+                    "PlotId", "PlotOrigin", "PlotChunks", "Hull")) {
                 if (tag.contains(key)) unreadable.put(key, tag.get(key).copy());
             }
             Aerolith.LOG.warn("Cannot reach the plot dimension for Aerolith craft {}; keeping its saved data unchanged", getUUID());

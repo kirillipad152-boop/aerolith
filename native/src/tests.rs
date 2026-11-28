@@ -71,6 +71,42 @@ fn freefall_uses_si_and_advances_exactly_one_tick_per_call() {
 }
 
 #[test]
+fn vacuum_preserves_momentum_but_thrusters_still_work() {
+    let mut world = World::default();
+    let mut initial = state(0., 100., 0.);
+    initial[7] = 10.;
+    let surfaces = [
+        0., 0., 0., 0., 1., 0., 0., 1., // exposed face
+        2., 0., 0., 0., 0., 0., 1., 100., // engine along +Z
+    ];
+    world.add_uniform(1, &initial, &CUBE, &surfaces).unwrap();
+    world.set_environment(Environment::parse(&[0.; 10]).unwrap());
+    let free = run(&mut world, 1, 20);
+    near(free[0], 10., 1.0e-9);
+    near(free[1], 100., 1.0e-9);
+    near(free[7], 10., 1.0e-9);
+    world.set_throttle(1, 1.).unwrap();
+    let powered = run(&mut world, 1, 20);
+    near(powered[9], 1., 1.0e-9);
+}
+
+#[test]
+fn altitude_changes_air_density_and_radial_gravity_holds_an_orbit() {
+    let earth = Environment::parse(&[1., 0., 0., 0., 100., 10., 1.225, 0., 20., 0.]).unwrap();
+    near(earth.air_density_at(Vec3::new(120., 0., 0.)), 1.225 / std::f64::consts::E, 1.0e-12);
+    near(earth.gravity_at(Vec3::new(200., 0., 0.)).x, -2.5, 1.0e-12);
+    assert_eq!(earth.gravity_at(ZERO), ZERO);
+    let mut world = World::default();
+    world.set_environment(Environment::parse(&[1., 0., 0., 0., 100., 10., 0., 0., 0., 0.]).unwrap());
+    let mut initial = state(200., 0., 0.);
+    initial[9] = 500.0_f64.sqrt(); // sqrt(local acceleration * orbital radius)
+    world.add_uniform(1, &initial, &CUBE, &[]).unwrap();
+    let result = run(&mut world, 1, 1_000);
+    near(vec3(&result).norm(), 200., 0.3);
+    assert!(result[2] < -50., "the craft did not follow a curved orbit");
+}
+
+#[test]
 fn staff_turns_a_body_with_torque_and_leaves_its_pose_to_the_solver() {
     let mut w = World::default();
     w.add_uniform(1, &state(0., 100., 0.), &CUBE, &[]).unwrap();
@@ -1566,7 +1602,7 @@ fn no_corner_turns_faster_than_the_speed_limit() {
     let craft = &w.crafts[&1];
     near(
         w.bodies[craft.handle].angvel().norm() * craft.radius,
-        MAX_SPEED,
+        DEFAULT_SPEED,
         1.0e-9,
     );
     // Blocks are not slowed down by it.
@@ -1576,6 +1612,38 @@ fn no_corner_turns_faster_than_the_speed_limit() {
         MAX_SPIN,
         1.0e-9,
     );
+}
+
+#[test]
+fn fast_flight_keeps_ccd_against_terrain_and_other_crafts() {
+    let mut world = World::default();
+    world.add_uniform(1, &state(0., 20., 0.), &CUBE, &[]).unwrap();
+    world.add_uniform(2, &state(20., 20., 5.), &CUBE, &[]).unwrap();
+    world.add_uniform(3, &state(0., 20., 5.), &CUBE, &[]).unwrap();
+    world.set_active(2, false).unwrap();
+    world.set_terrain(1, &[20., 20., 0., 0.2, 2., 2., 0.5, 0.]).unwrap();
+    for id in [1, 3] {
+        world.set_speed_limit(id, 24_000.).unwrap();
+        world.set_linear_velocity(id, Vec3::new(24_000., 0., 0.)).unwrap();
+    }
+    world.advance(Vec3::zeros()).unwrap();
+    for id in [1, 3] {
+        let x = world.bodies[world.crafts[&id].handle].translation().x;
+        assert!((10. ..20.).contains(&x), "craft {id} hit neither obstacle: x={x}");
+    }
+}
+
+#[test]
+fn extreme_velocity_remains_finite_and_stops_at_the_world_border() {
+    let mut world = World::default();
+    world.add_uniform(1, &state(0., 20., 0.), &CUBE, &[]).unwrap();
+    world.set_flight_bounds(Vec3::new(-500., -500., -500.), Vec3::new(500., 500., 500.)).unwrap();
+    world.set_speed_limit(1, f64::MAX).unwrap();
+    world.set_linear_velocity(1, Vec3::new(f64::MAX, 0., 0.)).unwrap();
+    let result = run(&mut world, 1, 1);
+    near(result[0], 500., 1.0e-6);
+    near(result[7], 0., 1.0e-6);
+    assert!(result.iter().all(|value| value.is_finite()));
 }
 
 #[test]

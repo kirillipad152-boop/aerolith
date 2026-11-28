@@ -302,9 +302,8 @@ public final class HullCollisions {
         double angularTravel = angle * absolute(local.getCenter()).add(halfSize(local)).length();
         double travel = previousPos.distanceTo(position) + angularTravel;
         if (travel <= EPS) return;
-        int steps = (int) Math.ceil(travel / POSE_STEP);
-        // shortcut: angular contact is sampled, not rotational CCD; leave fast/flipping hulls to normal entity movement.
-        if (steps > MAX_POSE_STEPS) return;
+        // Translation sweeps cover the entire segment even when a fast craft exceeds the sampling budget.
+        int steps = Math.min(MAX_POSE_STEPS, (int) Math.ceil(travel / POSE_STEP));
         Pose before = new Pose(previousPos, previousRot);
         AABB region = before.worldBounds(local).minmax(craft.getBoundingBox()).inflate(angularTravel + SUPPORT_DISTANCE + EPS);
         // On the client only the local player is moved here; other entities arrive from the server already carried.
@@ -413,9 +412,18 @@ public final class HullCollisions {
 
     private static List<Entity> entitiesNear(CraftEntity craft, AABB region, java.util.function.Predicate<Entity> wanted) {
         Crowd few = crowd;
-        if (few == null || few.level != craft.level()) return craft.level().getEntities(craft, region, wanted);
+        Iterable<? extends Entity> candidates;
+        if (few != null && few.level == craft.level()) {
+            candidates = few.entities;
+        } else if (region.getXsize() > 256 || region.getZsize() > 256) {
+            // A long flight can cross millions of empty chunk columns; inspect resident entities instead.
+            candidates = craft.level() instanceof net.minecraft.server.level.ServerLevel server
+                    ? server.getAllEntities() : craft.level().players();
+        } else {
+            return craft.level().getEntities(craft, region, wanted);
+        }
         List<Entity> near = List.of();
-        for (Entity entity : few.entities) {
+        for (Entity entity : candidates) {
             if (entity.getBoundingBox().intersects(region) && wanted.test(entity)) {
                 if (near.isEmpty()) near = new ArrayList<>();
                 near.add(entity);
@@ -504,7 +512,12 @@ public final class HullCollisions {
     private static Hit hitWorld(Entity entity, Sweep path) {
         Level level = entity.level();
         Hit best = null;
-        for (VoxelShape shape : level.getBlockCollisions(entity, path.bounds)) best = hitVoxels(path, shape, best);
+        double bottom = Math.max(path.bounds.minY, level.getMinY() - 1.0);
+        double top = Math.min(path.bounds.maxY, level.getMaxY() + 2.0);
+        if (bottom <= top) {
+            AABB withinBuildHeight = new AABB(path.bounds.minX, bottom, path.bounds.minZ, path.bounds.maxX, top, path.bounds.maxZ);
+            for (VoxelShape shape : level.getBlockCollisions(entity, withinBuildHeight)) best = hitVoxels(path, shape, best);
+        }
         for (VoxelShape shape : level.getEntityCollisions(entity, path.bounds)) best = hitVoxels(path, shape, best);
         WorldBorder border = level.getWorldBorder();
         if (border.isInsideCloseToBorder(entity, path.bounds)) best = hitVoxels(path, border.getCollisionShape(), best);

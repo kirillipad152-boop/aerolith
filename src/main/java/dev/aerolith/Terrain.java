@@ -2,8 +2,12 @@ package dev.aerolith;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.function.LongConsumer;
 
 import it.unimi.dsi.fastutil.doubles.DoubleArrayList;
@@ -12,6 +16,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
@@ -38,6 +43,7 @@ final class Terrain {
     private final int minSection;
     private final FrictionConfig materials;
     private final Long2ObjectOpenHashMap<Tile> tiles = new Long2ObjectOpenHashMap<>();
+    private final Set<ChunkPos> available = new HashSet<>();
     private final ArrayList<Tile> order = new ArrayList<>();
     private final ArrayList<Tile> stale = new ArrayList<>();
     private int cursorTile;
@@ -83,6 +89,26 @@ final class Terrain {
         this.maxBuildY = level.getMaxY();
         this.minSection = level.getMinSectionY();
         this.materials = materials;
+    }
+
+    void chunkChanged(ChunkPos chunk, boolean loaded) {
+        if (loaded) available.add(chunk);
+        else available.remove(chunk);
+        for (int y = minSection; y <= level.getMaxSectionY(); y++) {
+            Tile tile = tiles.get(BlockPos.asLong(chunk.x(), y, chunk.z()));
+            if (tile != null) mark(tile);
+        }
+    }
+
+    Map<ChunkPos, Range> loadedColumns(int x1, int y1, int z1, int x2, int y2, int z2) {
+        Map<ChunkPos, Range> ranges = new HashMap<>();
+        for (ChunkPos pos : available) {
+            int x = pos.x(), z = pos.z();
+            if (x >= x1 && x <= x2 && z >= z1 && z <= z2 && level.getChunkSource().getChunkNow(x, z) != null) {
+                ranges.put(pos, new Range(x, y1, z, x, y2, z));
+            }
+        }
+        return ranges;
     }
 
     private static final class Tile {
@@ -141,8 +167,8 @@ final class Terrain {
                 if (tile == null) {
                     tiles.put(key, tile = new Tile(key));
                     order.add(tile);
-                    mark(tile);
                 }
+                if (tile.users == 0) mark(tile);
                 tile.users++;
             });
         }
@@ -210,11 +236,11 @@ final class Terrain {
         if (stale.isEmpty()) return;
         cachedChunk = null;
         cachedChunkKey = Long.MIN_VALUE;
-        // A chunk that is not available right now is not empty ground: what is published stays, and it is asked for again.
         stale.removeIf(tile -> {
             if (tiles.get(tile.key) != tile) return true;
-            tile.stale = !update(world, tile);
-            return !tile.stale;
+            update(world, tile);
+            tile.stale = false;
+            return true;
         });
         cachedChunk = null;
     }
@@ -227,16 +253,15 @@ final class Terrain {
         if (index < order.size()) order.set(index, last);
     }
 
-    private boolean update(long world, Tile tile) {
+    private void update(long world, Tile tile) {
         int sx = tile.x, sy = tile.y, sz = tile.z;
         long chunkKey = net.minecraft.world.level.ChunkPos.pack(sx >> 4, sz >> 4);
         LevelChunk chunk = cachedChunkKey == chunkKey && cachedChunk != null ? cachedChunk : loadCachedChunk(chunkKey, sx >> 4, sz >> 4);
-        if (chunk == null) return false;
-        LevelChunkSection section = chunk.getSection(level.getSectionIndex(sy));
         boxes.clear();
         water.clear();
         tile.dynamic = false;
-        if (!section.hasOnlyAir()) {
+        if (chunk != null && !chunk.getSection(level.getSectionIndex(sy)).hasOnlyAir()) {
+            LevelChunkSection section = chunk.getSection(level.getSectionIndex(sy));
             Arrays.fill(solid, null);
             BlockState last = null;
             FrictionConfig.Contact lastSolid = null;
@@ -299,7 +324,6 @@ final class Terrain {
         }
         tile.boxes = publish(world, tile.key, tile.boxes, boxes, false);
         tile.water = publish(world, tile.key, tile.water, water, true);
-        return true;
     }
 
     private static double[] publish(long world, long key, double[] prior, DoubleArrayList data, boolean fluid) {

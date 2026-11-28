@@ -112,6 +112,16 @@ public final class AerolithApi {
         return InternalApi.getWind(level);
     }
 
+    /** Sets the dimension's craft environment for the next physics step. Reapply it when the level is loaded. */
+    public static void setFlightEnvironment(ServerLevel level, FlightEnvironment environment) {
+        InternalApi.setFlightEnvironment(Objects.requireNonNull(level, "level"), Objects.requireNonNull(environment, "environment"));
+    }
+
+    /** Returns the dimension's current craft environment. The default is {@link FlightEnvironment#NORMAL}. */
+    public static FlightEnvironment getFlightEnvironment(ServerLevel level) {
+        return InternalApi.getFlightEnvironment(Objects.requireNonNull(level, "level"));
+    }
+
     /** Number of loaded crafts tracked in {@code level}'s physics world. */
     public static int getCraftCount(ServerLevel level) {
         Objects.requireNonNull(level, "level");

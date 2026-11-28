@@ -16,6 +16,8 @@ import org.joml.Quaternionf;
  * Use on the thread that owns the level. Flight controls take effect on the next physics step.
  */
 public interface CraftHandle {
+    double DEFAULT_FLIGHT_SPEED = 80.0;
+
     int id();
 
     UUID uuid();
@@ -64,6 +66,25 @@ public interface CraftHandle {
     boolean isAnchored();
 
     void setAnchored(boolean anchored);
+
+    /** Whether an unanchored craft requests nearby world chunks (server-side setting, off by default). */
+    boolean loadsChunks();
+
+    /** Enables or disables flight chunk loading for this craft; saved with the craft (server-only). */
+    boolean setLoadsChunks(boolean enabled);
+
+    /** The configured linear speed limit in m/s (server-side setting, defaults to 80). */
+    double flightSpeedLimit();
+
+    /** Sets the saved linear speed limit to any finite nonnegative value in m/s (server-only). */
+    boolean setFlightSpeedLimit(double metersPerSecond);
+
+    /**
+     * Sets the world-space center-of-mass velocity in m/s for the next physics step (server-only).
+     * Requires an unanchored craft. A faster request raises its limit automatically.
+     * Actual motion is subject to drag, collisions, and the world's coordinate bounds.
+     */
+    boolean setLinearVelocity(Vec3 metersPerSecond);
 
     /** Wakes a sleeping body in the native physics engine (server-only). */
     boolean wake();

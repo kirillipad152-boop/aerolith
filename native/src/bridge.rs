@@ -273,6 +273,70 @@ pub extern "system" fn Java_dev_aerolith_NativePhysics_impulse<'a>(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_aerolith_NativePhysics_setEnvironment<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    world: jlong,
+    configuration: JDoubleArray<'a>,
+) {
+    env.with_env(|env| {
+        let values = read_array(env, &configuration, 10)?;
+        let environment = Environment::parse(&values)?;
+        in_world(world, |w| {
+            w.set_environment(environment);
+            Ok(())
+        })
+    })
+    .resolve::<JavaException>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_aerolith_NativePhysics_setFlightBounds<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    world: jlong,
+    min_x: jdouble,
+    min_y: jdouble,
+    min_z: jdouble,
+    max_x: jdouble,
+    max_y: jdouble,
+    max_z: jdouble,
+) {
+    env.with_env(|_| {
+        in_world(world, |w| {
+            w.set_flight_bounds(Vec3::new(min_x, min_y, min_z), Vec3::new(max_x, max_y, max_z))
+        })
+    })
+    .resolve::<JavaException>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_aerolith_NativePhysics_setSpeedLimit<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    world: jlong,
+    body: jlong,
+    speed: jdouble,
+) {
+    env.with_env(|_| in_world(world, |w| w.set_speed_limit(body, speed)))
+        .resolve::<JavaException>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_aerolith_NativePhysics_setLinearVelocity<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    world: jlong,
+    body: jlong,
+    vx: jdouble,
+    vy: jdouble,
+    vz: jdouble,
+) {
+    env.with_env(|_| in_world(world, |w| w.set_linear_velocity(body, Vec3::new(vx, vy, vz))))
+        .resolve::<JavaException>();
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_aerolith_NativePhysics_staffPull<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,

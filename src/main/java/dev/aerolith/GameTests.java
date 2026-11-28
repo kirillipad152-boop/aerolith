@@ -79,7 +79,12 @@ final class GameTests {
         add("rotatedcontactandsliderespectterrain", "default", 100, false, HullCollisionGameTests::rotatedContactAndSlideRespectTerrain);
         add("crossaxesandhullopeningsstayempty", "default", 100, false, HullCollisionGameTests::crossAxesAndHullOpeningsStayEmpty);
         add("placementseesbothsidesofacolumnandtrackshullchanges", "default", 100, false, HullCollisionGameTests::placementSeesBothSidesOfAColumnAndTracksHullChanges);
-        add("trackingrestorescraftresources", "default", 100, false, CraftTrackingGameTests::trackingRestoresCraftResources);
+        add("trackingkeepscraftresourcesoutsidechunks", "default", 100, false, CraftTrackingGameTests::trackingKeepsCraftResourcesOutsideChunks);
+        add("fastflightandplottickswithoutloadingchunks", "default", 160, false, CraftTrackingGameTests::fastFlightAndPlotTicksWithoutLoadingChunks);
+        add("commandtestsflightthroughunloadedchunks", "aerolith_testflight", 150, false,
+                CraftTrackingGameTests::commandTestsFlightThroughUnloadedChunks);
+        add("flightenvironmentsupportsvacuumandplanetgravity", "aerolith_space", 120, false,
+                CraftTrackingGameTests::flightEnvironmentSupportsVacuumAndPlanetGravity);
         add("craftssurviveaslowengineandaserverstall", "aerolith_slow", 600, false, CraftTrackingGameTests::craftsSurviveASlowEngineAndAServerStall);
         add("interpolatedboundsfollowrenderedpose", "default", 100, false, CraftTrackingGameTests::interpolatedBoundsFollowRenderedPose);
         add("slabsupportsandcarriesitems", "default", 100, false, HullCollisionGameTests::slabSupportsAndCarriesItems);

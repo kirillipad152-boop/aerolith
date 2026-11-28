@@ -1,7 +1,7 @@
 //! One block is one meter. The pose is the craft reference origin; linear velocity is at its COM.
 //! Each 50 ms tick has four steps of motion. Contacts are looked for in each, or once a tick for slow, supported dry bodies.
-//! COM motion is bounded by 80 m/s, rotation by 30 rad/s (4 m and 1.5 rad per tick) and by the spin at which the
-//! farthest corner would turn at 80 m/s.
+//! COM motion defaults to 80 m/s; rotation is bounded by 30 rad/s and by the spin at which the farthest
+//! corner would turn at 80 m/s.
 
 use std::collections::BTreeMap;
 #[cfg(test)]
@@ -15,10 +15,12 @@ use rapier3d_f64::rayon::{ThreadPool, ThreadPoolBuilder};
 
 use contacts::{Contacts, FrictionGrid, Solids};
 use crafts::Crafts;
+use environment::Environment;
 
 mod bridge;
 mod contacts;
 mod crafts;
+mod environment;
 mod fluids;
 #[cfg(test)]
 mod tests;
@@ -96,10 +98,12 @@ const CONTACT_SAG: f64 = 0.002;
 /// Fewer awake bodies than this are faster done by one thread than handed around.
 const MANY: usize = 48;
 const GRAVITY: f64 = 9.81;
-const MAX_SPEED: f64 = 80.0;
+const DEFAULT_SPEED: f64 = 80.0;
+// The diagonal of the entire representable flight space per tick. Faster requests cannot traverse any farther.
+const WORLD_TRAVEL_SPEED: f64 = 2.0e9;
 const MAX_SPIN: f64 = 30.0;
-/// Contacts are foreseen this far ahead: the farthest a body travels in a fine step.
-const SOFT_CCD: f64 = MAX_SPEED * TICK / SUBSTEPS as f64;
+/// Predict ordinary contacts locally; fast linear motion also uses a continuous sweep.
+const SOFT_CCD: f64 = DEFAULT_SPEED * TICK / SUBSTEPS as f64;
 /// A contact nearer than this has been made; Rapier's own prediction distance.
 const TOUCHING: f64 = 0.002;
 const STATE_LEN: usize = 13;
@@ -250,7 +254,8 @@ struct Craft {
     radius: f64,
     /// Half the thickness of its thinnest box. Moving less than this between steps it cannot pass through anything.
     thin: f64,
-    /// The safety limit of its spin: no corner faster than `MAX_SPEED`.
+    max_speed: f64,
+    /// The safety limit of its spin: no corner faster than `DEFAULT_SPEED` from rotation alone.
     max_spin: f64,
     /// Forces during the coming tick and where they act: what stands on the craft.
     loads: Vec<(Vec3, Pos)>,
@@ -315,7 +320,9 @@ struct World {
     terrain: BTreeMap<i64, Vec<(BoxShape, ColliderHandle)>>,
     terrain_count: usize,
     water: fluids::WaterGrid,
-    starts: Vec<(RigidBodyHandle, Pos, UnitQuaternion<f64>, f64)>,
+    starts: Vec<(RigidBodyHandle, Pos, UnitQuaternion<f64>, f64, f64)>,
+    flight_bounds: Option<(Vec3, Vec3)>,
+    environment: Environment,
     fluid_scratch: fluids::Scratch,
     pipeline: PhysicsPipeline,
     bodies: RigidBodySet,
@@ -420,7 +427,7 @@ impl World {
         let handle = self.bodies.insert(
             RigidBodyBuilder::dynamic()
                 .position(pose)
-                .linvel(limit(vec3(&state[7..]), MAX_SPEED))
+                .linvel(limit(vec3(&state[7..]), DEFAULT_SPEED))
                 .soft_ccd_prediction(SOFT_CCD)
                 .additional_mass_properties(mass)
                 .build(),
@@ -454,7 +461,7 @@ impl World {
             .map(|b| (b.center - com).norm() + b.half.norm())
             .chain(surfaces.iter().map(|s| (s.point - com).norm()))
             .fold(0.0, f64::max);
-        let max_spin = MAX_SPIN.min(MAX_SPEED / radius);
+        let max_spin = MAX_SPIN.min(DEFAULT_SPEED / radius);
         body.set_angvel(limit(vec3(&state[10..]), max_spin), true);
         let thin = boxes.iter().map(|b| b.half.min()).fold(f64::MAX, f64::min);
         self.dirty = true;
@@ -462,6 +469,7 @@ impl World {
             id,
             radius,
             thin,
+            max_speed: DEFAULT_SPEED,
             max_spin,
             moved: false,
             loads: Vec::new(),
@@ -531,6 +539,52 @@ impl World {
         Ok(())
     }
 
+    fn set_speed_limit(&mut self, id: i64, speed: f64) -> Result<()> {
+        bound([speed], 0.0, f64::MAX, "flight speed limit out of range")?;
+        let speed = speed.min(WORLD_TRAVEL_SPEED);
+        let craft = self.crafts.get_mut(&id).ok_or(Fault::Argument("unknown body handle"))?;
+        craft.max_speed = speed;
+        if let Some(vels) = &mut craft.frozen {
+            vels.linvel = limit(vels.linvel, speed);
+        } else {
+            let body = &mut self.bodies[craft.handle];
+            body.set_linvel(limit(*body.linvel(), speed), false);
+        }
+        Ok(())
+    }
+
+    fn set_linear_velocity(&mut self, id: i64, velocity: Vec3) -> Result<()> {
+        bound(velocity.iter().copied(), -f64::MAX, f64::MAX, "flight velocity out of range")?;
+        let craft = self.crafts.get_mut(&id).ok_or(Fault::Argument("unknown body handle"))?;
+        let velocity = limit(velocity, craft.max_speed);
+        if let Some(vels) = &mut craft.frozen {
+            vels.linvel = velocity;
+        } else {
+            self.bodies[craft.handle].set_linvel(velocity, true);
+        }
+        Ok(())
+    }
+
+    fn set_flight_bounds(&mut self, min: Vec3, max: Vec3) -> Result<()> {
+        bound(min.iter().chain(max.iter()).copied(), -MAX_WORLD_COORD, MAX_WORLD_COORD, "flight bounds out of range")?;
+        if (0..3).any(|axis| min[axis] > max[axis]) {
+            return Err(Fault::Argument("invalid flight bounds"));
+        }
+        self.flight_bounds = Some((min, max));
+        Ok(())
+    }
+
+    fn set_environment(&mut self, environment: Environment) {
+        if self.environment != environment {
+            self.environment = environment;
+            for craft in self.crafts.values() {
+                if craft.frozen.is_none() {
+                    self.bodies[craft.handle].wake_up(true);
+                }
+            }
+        }
+    }
+
     fn set_flaps(&mut self, id: i64, flaps: f64) -> Result<()> {
         bound([flaps], 0.0, 1.0, "flaps must be in [0, 1]")?;
         self.craft_mut(id)?.flaps = flaps;
@@ -556,10 +610,10 @@ impl World {
             .ok_or(Fault::Argument("unknown body handle"))?;
         let body = &mut self.bodies[craft.handle];
         if let Some(vels) = &mut craft.frozen {
-            vels.linvel = limit(vels.linvel + impulse / body.mass(), MAX_SPEED);
+            vels.linvel = limit(vels.linvel + impulse / body.mass(), craft.max_speed);
         } else {
             body.apply_impulse(impulse, true);
-            cap_velocities(body, craft.max_spin)?;
+            cap_velocities(body, craft.max_speed, craft.max_spin)?;
         }
         Ok(())
     }
@@ -589,7 +643,7 @@ impl World {
             body.mass_properties().effective_angular_inertia() * ((desired - body.angvel()) * 0.8);
         body.apply_impulse(impulse, true);
         body.apply_torque_impulse(torque, true);
-        cap_velocities(body, craft.max_spin)
+        cap_velocities(body, craft.max_speed, craft.max_spin)
     }
 
     fn wake(&mut self, id: i64) -> Result<()> {
@@ -613,10 +667,10 @@ impl World {
         let body = &mut self.bodies[craft.handle];
         if let Some(vels) = &mut craft.frozen {
             // A frozen craft keeps its saved momentum; only the linear part is meaningful there.
-            vels.linvel = limit(vels.linvel + impulse / body.mass(), MAX_SPEED);
+            vels.linvel = limit(vels.linvel + impulse / body.mass(), craft.max_speed);
         } else {
             body.apply_impulse_at_point(impulse, point, true);
-            cap_velocities(body, craft.max_spin)?;
+            cap_velocities(body, craft.max_speed, craft.max_spin)?;
         }
         Ok(())
     }
@@ -694,6 +748,7 @@ impl World {
     fn calm(&self, wind: Vec3) -> bool {
         !self.dirty
             && wind == Vec3::zeros()
+            && self.environment.has_vertical_gravity()
             && self.crafts.values().all(|craft| {
                 let body = &self.bodies[craft.handle];
                 craft.frozen.is_some()
@@ -702,7 +757,8 @@ impl World {
                         && craft.loads.is_empty()
                         && body.linvel().norm() + body.angvel().norm() * craft.radius < CALM_SPEED
                         && self.supported(body)
-                        && !self.water.near(body.center_of_mass().coords, craft.radius))
+                        && (self.environment.water_density == 0.
+                            || !self.water.near(body.center_of_mass().coords, craft.radius)))
             })
     }
 
@@ -734,11 +790,11 @@ impl World {
             let body = &self.bodies[craft.handle];
             if craft.frozen.is_none()
                 && body.is_sleeping()
-                && (wind != Vec3::zeros()
-                    || craft.throttle != 0.0
-                    || self
-                        .water
-                        .changed_near(body.center_of_mass().coords, craft.radius))
+                    && ((wind != Vec3::zeros() && self.environment.air_density_at(body.center_of_mass().coords) > 0.)
+                        || craft.throttle != 0.0
+                        || (self.environment.water_density > 0. && self
+                            .water
+                            .changed_near(body.center_of_mass().coords, craft.radius)))
             {
                 self.bodies[craft.handle].wake_up(true);
                 self.profile.wakes += 1;
@@ -780,10 +836,11 @@ impl World {
                     craft.handle,
                     *body.center_of_mass(),
                     *body.rotation(),
+                    craft.max_speed,
                     craft.max_spin,
                 ));
-                fluids::apply_forces(body, craft, &self.water, wind, dt, &mut self.fluid_scratch)?;
-                cap_velocities(body, craft.max_spin)?;
+                fluids::apply_forces(body, craft, &self.water, self.environment, wind, dt, &mut self.fluid_scratch)?;
+                cap_velocities(body, craft.max_speed, craft.max_spin)?;
                 // Foreseen contacts stop a body at the surface, but only along its linear path. The exact sweep rebuilds a
                 // tree of every collider in the world and ignores shorter moves than this anyway.
                 let sweep = body.linvel().norm() + body.angvel().norm() * craft.radius;
@@ -819,10 +876,13 @@ impl World {
                 self.profile.pipeline += mark.elapsed();
                 mark = std::time::Instant::now();
             }
-            for &(handle, com, rotation, max_spin) in start.iter() {
+            for &(handle, com, rotation, max_speed, max_spin) in start.iter() {
                 let body = &mut self.bodies[handle];
-                cap_velocities(body, max_spin)?;
-                cap_motion(body, com, rotation, dt, max_spin)?;
+                cap_velocities(body, max_speed, max_spin)?;
+                cap_motion(body, com, rotation, dt, max_speed, max_spin)?;
+                if let Some((min, max)) = self.flight_bounds {
+                    constrain_to_world(body, com.coords - rotation * body.local_center_of_mass().coords, min, max);
+                }
             }
             if profiling {
                 self.profile.rest += mark.elapsed();
@@ -914,12 +974,12 @@ fn state_of(body: &RigidBody, vels: &RigidBodyVelocity) -> [f64; STATE_LEN] {
     ]
 }
 
-fn cap_velocities(body: &mut RigidBody, max_spin: f64) -> Result<()> {
+fn cap_velocities(body: &mut RigidBody, max_speed: f64, max_spin: f64) -> Result<()> {
     let (v, w) = (*body.linvel(), *body.angvel());
     if !v.iter().chain(w.iter()).all(|x| x.is_finite()) {
         return Err(Fault::State("physics produced a non-finite velocity"));
     }
-    body.set_linvel(limit(v, MAX_SPEED), false);
+    body.set_linvel(limit(v, max_speed), false);
     body.set_angvel(limit(w, max_spin), false);
     Ok(())
 }
@@ -930,6 +990,7 @@ fn cap_motion(
     start: Pos,
     rotation: UnitQuaternion<f64>,
     dt: f64,
+    max_speed: f64,
     max_spin: f64,
 ) -> Result<()> {
     let travel = body.center_of_mass() - start;
@@ -941,7 +1002,7 @@ fn cap_motion(
     {
         return Err(Fault::State("physics produced a non-finite pose"));
     }
-    let distance = MAX_SPEED * dt;
+    let distance = max_speed * dt;
     let angle = rotation.angle_to(current);
     if travel.norm_squared() > distance * distance || angle > max_spin * dt {
         let com = start + limit(travel, distance);
@@ -970,6 +1031,23 @@ fn bound_impulse(impulse: Vec3, point: Pos) -> Result<()> {
         MAX_WORLD_COORD,
         "impulse point out of range",
     )
+}
+
+fn constrain_to_world(body: &mut RigidBody, prior: Vec3, min: Vec3, max: Vec3) {
+    let position = *body.translation();
+    let mut constrained = position;
+    let mut velocity = *body.linvel();
+    for axis in 0..3 {
+        // When a border shrinks onto an existing craft, allow it to fly back in instead of teleporting it.
+        constrained[axis] = position[axis].clamp(min[axis].min(prior[axis]), max[axis].max(prior[axis]));
+        if (position[axis] - constrained[axis]) * velocity[axis] > 0.0 {
+            velocity[axis] = 0.0;
+        }
+    }
+    if constrained != position {
+        body.set_translation(constrained, false);
+        body.set_linvel(velocity, false);
+    }
 }
 
 fn vec3(values: &[f64]) -> Vec3 {

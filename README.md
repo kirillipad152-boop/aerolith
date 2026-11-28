@@ -17,7 +17,7 @@ Aerolith turns any structure you build into a **physics craft**: a rigid body wi
 
 The **Physics Assembler** block (crafted from iron ingots, an amethyst block, copper ingots and a piston) is the survival way to make a craft. Use it to turn the structure it is part of into a craft: every block that touches it, and the blocks touching those, within its range. Sneak-use it with an empty hand to cycle the range (1, 2, 4, 8, 16, 32 or 50 blocks on each axis from itself; 50 is a cube of just over a million blocks). Used again once it is part of a craft, it turns the craft back into blocks.
 
-A craft holds up to **1,000,000 blocks** and spans up to 255 blocks on each axis. At most 16,384 crafts are loaded per dimension. These are limits on size and count, not a promise of 20 TPS at full load. A craft can move above or below the world's build height without freezing or being deleted by the void. Docking still requires valid block positions, and physics still pauses in unloaded areas.
+A craft holds up to **1,000,000 blocks** and spans up to 255 blocks on each axis. At most 16,384 crafts are simulated per dimension. These are limits on size and count, not a promise of 20 TPS at full load. A craft can move above or below build height and through unloaded world chunks. Its plot keeps running and it still collides with other crafts; terrain and water only participate where their chunks are loaded. Aerolith does not request world chunks for flight by default, and normal player chunk loading still applies. Set `pause-when-empty-seconds=0` on a dedicated server if flights should continue with nobody connected. Docking requires loaded terrain and valid block positions.
 
 ### What to build from
 
@@ -93,13 +93,34 @@ overrides = ["minecraft:packed_ice=0.015", "minecraft:oak_planks=0.82"]
 - **People, mobs and drops:** obstacles are tested against the rotated hull. Only mobs, not players or drops, apply their weight and footsteps at the support point. At sharp turns the carrying between ticks is approximate.
 - **Air:** pressure grows with the square of the relative speed, and tangential flow adds surface drag. Faces covered by neighbouring blocks are excluded. Add-ons can define wings and control surfaces with lift, drag and a smooth post-stall curve. This is not a flow simulation.
 - **Water:** the submerged volume and its centre give the buoyancy force `rho*g*V` and its moment. Sealed interior air adds displacement without adding collision shapes or drag on the air itself. Breaching a sealed hull removes that extra displacement. Sealing is tested on block cells, not every crack in a partial shape. The model does not simulate progressive flooding, ballast or waves.
-- **Integration:** a game tick is `0.05 s`. For fast collisions, loads and water the engine uses four substeps of `0.0125 s`. If all active bodies move slowly on dry support with no extra load, the solver may take a single contact step. Sleeping bodies wake from a push, wind, or a change of support or water. An unloaded area and `/tick freeze` pause the simulation. Safety limits are `80 m/s` for the centre of mass and for any point of the hull, and `30 rad/s`: a large hull rotates slower so its edge does not exceed 80 m/s. With 48 or more active bodies, work can be split across up to eight workers, leaving two cores for the game by default.
+- **Integration:** a game tick is `0.05 s`. For fast collisions, loads and water the engine uses four substeps of `0.0125 s`. If all active bodies move slowly on dry support with no extra load, the solver may take a single contact step. Sleeping bodies wake from a push, wind, or a change of support or water. `/tick freeze` pauses simulation. The default linear limit is `80 m/s`; add-ons can raise it. Spin remains limited to `30 rad/s` and `80 m/s` at the edge from rotation alone. Movement respects the world border and Minecraft's entity coordinate range. With 48 or more active bodies, work can be split across up to eight workers, leaving two cores for the game by default.
 - **Off the server tick:** physics computes on a worker; the server applies completed poses. If a step is late, the tick waits at most 15 ms at that point, then keeps the last pose until the step is ready. Immediate edits or API impulses can still wait for the in-flight step. Use `-Daerolith.syncPhysics=true` to wait for every step before the server tick continues.
 - **Solver budget:** if an engine step exceeds 35 ms, the next one gets fewer contact sweeps, down to 16 per run, and gets them back when there is headroom. This is a quality/work trade-off under load, not a hard limit on tick time. Set `AEROLITH_TICK_BUDGET_MS=0` to disable it or `AEROLITH_THREADS=1` to run the solver without a worker pool.
 
 ### Add-on API
 
 `dev.aerolith.api` exposes craft assembly, queries, editing, impulses and flight controls via `AerolithApi` and `CraftHandle`. Use them on the thread that owns the level. Use `AerolithMaterials` during common setup to define density, friction, sealing or aerodynamic behavior. Thrusters and flight surfaces are available to add-ons; they do not add vanilla items or controls. Post-step listeners run on the server thread after a completed step is applied, not on every server tick when physics is late.
+
+```java
+craft.setLoadsChunks(false); // Default: fly and run the plot without requesting world chunks.
+craft.setLinearVelocity(new Vec3(24_000, 0, 0)); // World-space m/s; raises the craft's speed limit if needed.
+```
+
+`setLoadsChunks(true)` requests the chunk under an unanchored craft and nearby chunks asynchronously. It does not preload the whole route. `setFlightSpeedLimit(double)` sets the per-craft limit for impulses and other forces; `setLinearVelocity(Vec3)` accepts finite components and requires an unanchored craft. The limit and loading setting are saved. Actual flight still has drag and collisions.
+
+### Space and atmosphere
+
+`AerolithApi.setFlightEnvironment(level, FlightEnvironment.VACUUM)` removes gravity, air and water forces for crafts in that dimension. Engines registered as `SurfaceBehavior.THRUST` still work. To model a planet with an atmosphere:
+
+```java
+AerolithApi.setFlightEnvironment(level, new FlightEnvironment(
+    new FlightEnvironment.PlanetGravity(new Vec3(0, -6_371_000, 0), 6_371_000, 9.81),
+    new FlightEnvironment.Atmosphere(1.225, 64, 8_500),
+    1_000
+));
+```
+
+Planet gravity points toward the centre and falls off with distance squared above the surface. Air density falls exponentially above the reference altitude; above a planet, altitude means distance from its surface. `UniformGravity` sets any constant acceleration vector and `Atmosphere.uniform(...)` sets constant air density. `setWind(...)` controls ambient wind independently. In orbit use a higher craft speed limit as needed (circular speed is `sqrt(local gravity × distance from centre)`). Set the environment again when the level loads. These settings affect Aerolith crafts; vanilla players and mobs keep their own gravity.
 
 ## Craft blocks are real blocks
 
@@ -117,12 +138,15 @@ What does not work or is not saved:
 - Editing sign text: the editing window does not open, because the block entity exists only in the craft's dimension.
 - **Assembling** takes all blocks of the chosen area with the data of chests, furnaces and so on, but **open water** in the area stays in the world, so the sea does not travel with a raft. **Disassembling** returns the blocks with their data; water poured into a craft is not returned to the world.
 - If part of a craft breaks off, it becomes a separate craft with its own blocks. Water left with pieces that have no blocks disappears.
-- Crafts saved by older versions are moved into cells automatically when first loaded.
+- Crafts saved by older versions are moved into cells automatically when first loaded. Each dimension's `data/aerolith/crafts.dat` stores its active crafts independently of chunk files, including when they save in unloaded terrain.
 - A new dimension counts as "experimental" for a world: when you first load an existing world, the vanilla screen asks you to confirm once. The storage is in `dimensions/aerolith/plot` in the world folder and must not be deleted: all craft blocks go with it.
 
 This is not an implementation of interactive sub-levels. Thrown items collide with a hull but are not Rapier bodies of their own, and there is no separate projectile collision. Test in a new world: ordinary assembly and placement failures are rolled back, but the writing of world regions and Minecraft entities is not atomic if the process is killed.
 
 ## Performance
+
+Operators can run `/aerolith testflight` to check live flight through unloaded chunks. The command finds an unloaded route,
+launches a one-block craft, checks its movement and a scheduled redstone lamp tick, then removes the test craft.
 
 On a loaded area an operator can create rafts with `/aerolith spawn <count> <x> <y> <z> [block]`. For example `/aerolith spawn 10000 1 1 1` creates separate one-block wooden bodies, and `/aerolith spawn 1 32 32 32 minecraft:stone` one raft of 32,768 blocks. The command works in batches and skips occupied and unloaded places. In a test world remove the result with `/kill @e[tag=aerolith_spawned]`.
 
