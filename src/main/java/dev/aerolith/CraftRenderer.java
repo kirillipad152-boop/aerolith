@@ -30,6 +30,7 @@ final class CraftRenderer extends EntityRenderer<CraftEntity, CraftRenderer.Stat
         List<BlockEntityRenderState> blockEntities = List.of();
         List<Crack> cracks = new ArrayList<>();
         List<Outline> outlines = new ArrayList<>();
+        AirflowStreamlines.Frame airflow;
         BlockPos origin;
     }
     private record Crack(BlockPos offset, List<BlockStateModelPart> parts, int phase, boolean translucent) {}
@@ -42,13 +43,15 @@ final class CraftRenderer extends EntityRenderer<CraftEntity, CraftRenderer.Stat
 
     @Override
     protected AABB getBoundingBoxForCulling(CraftEntity craft, float partialTick) {
-        return craft.renderBounds(partialTick);
+        AABB bounds = craft.renderBounds(partialTick);
+        return AirflowOverlay.isActive(craft) && craft.hull() != null ? bounds.inflate(craft.hull().radius * 2 + 22) : bounds;
     }
 
     @Override
     public void extractRenderState(CraftEntity craft, State render, float partialTick) {
         super.extractRenderState(craft, render, partialTick);
         render.rotation = craft.orientation(partialTick);
+        render.airflow = AirflowOverlay.frame(craft, render.rotation, partialTick);
         render.origin = craft.plotOrigin();
         var client = Minecraft.getInstance();
         PlotLevel plot = PlotClient.shadow();
@@ -98,6 +101,7 @@ final class CraftRenderer extends EntityRenderer<CraftEntity, CraftRenderer.Stat
         for (var outline : render.outlines) {
             collector.submitShapeOutline(pose, Shapes.create(outline.box), RenderTypes.linesTranslucent(), outline.color, 2f, false);
         }
+        if (render.airflow != null) render.airflow.submit(pose, collector);
         pose.popPose();
     }
 

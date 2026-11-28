@@ -145,6 +145,12 @@ This is not an implementation of interactive sub-levels. Thrown items collide wi
 
 ## Performance
 
+Run `/aerolith airflow` on the client to toggle animated streamlines around the craft you are riding, looking at, or nearest to
+within 64 blocks. `/aerolith airflow on` and `/aerolith airflow off` also work without operator permissions. The HUD shows
+airspeed relative to the craft and local air density from the server. The lines show the direction and speed of the flow
+around an approximation of the hull; there are no lines in vacuum or still air. Multiplayer servers need to support airflow
+telemetry; the rest of the network protocol is unchanged.
+
 Operators can run `/aerolith testflight` to check live flight through unloaded chunks. The command finds an unloaded route,
 launches a one-block craft, checks its movement and a scheduled redstone lamp tick, then removes the test craft.
 
