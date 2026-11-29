@@ -73,6 +73,17 @@ public interface CraftHandle {
     /** Enables or disables flight chunk loading for this craft; saved with the craft (server-only). */
     boolean setLoadsChunks(boolean enabled);
 
+    /** Whether mounted players request and receive terrain normally (server-side setting, on by default). */
+    boolean passengerChunkLoading();
+
+    /**
+     * Enables or suspends world chunk requests and terrain streaming for mounted players (server-only).
+     * This runtime setting applies while mounted and is independent of {@link #setLoadsChunks(boolean)}.
+     * Call with {@code true} to resume terrain, for example before landing. Dismounting restores normal
+     * player loading even if the setting stays off on the craft. The setting is not saved.
+     */
+    boolean setPassengerChunkLoading(boolean enabled);
+
     /** The configured linear speed limit in m/s (server-side setting, defaults to 80). */
     double flightSpeedLimit();
 

@@ -205,6 +205,14 @@ public final class InternalApi {
                     && WorldPhysics.of(server).setLoadsChunks(entity, enabled);
         }
 
+        @Override public boolean passengerChunkLoading() { return entity.passengerChunkLoading(); }
+
+        @Override public boolean setPassengerChunkLoading(boolean enabled) {
+            if (!(entity.level() instanceof ServerLevel) || entity.isRemoved()) return false;
+            entity.setPassengerChunkLoading(enabled);
+            return true;
+        }
+
         @Override public double flightSpeedLimit() { return entity.flightSpeedLimit(); }
 
         @Override public boolean setFlightSpeedLimit(double metersPerSecond) {

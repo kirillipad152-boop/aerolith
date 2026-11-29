@@ -4,7 +4,10 @@
   "package": "dev.aerolith.mixin",
   "compatibilityLevel": "JAVA_25",
   "mixins": [
+    "CraftMotionSyncMixin",
+    "CraftPassengerChunksMixin",
     "CraftPositionMixin",
+    "CraftRiderTrackingMixin",
     "CraftTrackingMixin",
     "CraftVehicleMixin",
     "DistanceManagerPlotMixin",
@@ -22,6 +25,7 @@
     "ServerLevelPlotMixin"
   ],
   "client": [
+    "CraftMotionClientMixin",
     "CraftSectionVisibilityMixin",
     "LevelRendererMeshMixin",
     "StaffMouseTurnMixin"

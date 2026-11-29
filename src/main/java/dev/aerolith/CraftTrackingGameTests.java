@@ -68,6 +68,9 @@ final class CraftTrackingGameTests {
         var craft = handle.entity();
         var plot = craft.plotLevel();
         test.assertFalse(handle.loadsChunks(), "Crafts must not request world chunks by default");
+        test.assertTrue(handle.passengerChunkLoading(), "Passengers should load chunks by default");
+        test.assertTrue(handle.setPassengerChunkLoading(false) && !handle.passengerChunkLoading() && !handle.loadsChunks(),
+                "An add-on could not independently suspend passenger chunk loading");
         test.assertTrue(handle.setLoadsChunks(true) && handle.loadsChunks(), "The add-on could not enable chunk loading");
         test.assertTrue(handle.setLoadsChunks(false) && !handle.loadsChunks(), "The add-on could not disable chunk loading");
         test.assertTrue(handle.setLinearVelocity(new Vec3(24_000, 0, 0)) && handle.flightSpeedLimit() == 24_000,
@@ -98,7 +101,7 @@ final class CraftTrackingGameTests {
             test.assertTrue(restored != null && restored != craft && craft.isRemoved()
                     && !WorldPhysics.chunkLoaded(level, restored.blockPosition()), "The save did not restore the unloaded craft");
             test.assertTrue(restored.position().equals(craft.position()) && restored.comVelocity().equals(craft.comVelocity())
-                    && restored.flightSpeedLimit() == 24_000 && !restored.loadsChunks()
+                    && restored.flightSpeedLimit() == 24_000 && !restored.loadsChunks() && restored.passengerChunkLoading()
                     && !restored.cells().get(lamp).getValue(BlockStateProperties.LIT), "Flight or plot state was lost in the save");
             restored.discard();
         }).thenSucceed();
@@ -218,6 +221,13 @@ final class CraftTrackingGameTests {
         test.assertTrue(bounds.getMinPosition().distanceTo(expected.getMinPosition()) < 1.0e-5
                 && bounds.getMaxPosition().distanceTo(expected.getMaxPosition()) < 1.0e-5,
                     "The culling box did not match the translated, half-rotated craft");
+        test.assertTrue(!craft.isLongPhysicsPose(to), "A short step needs no long-physics marker");
+        state[0] += 400;
+        craft.applyNative(state, 0);
+        Vec3 fastPose = craft.position();
+        test.assertTrue(craft.isLongPhysicsPose(fastPose), "A 400 m physics step lost its interpolation marker");
+        craft.setPos(fastPose.add(400, 0, 0));
+        test.assertTrue(!craft.isLongPhysicsPose(craft.position()), "A teleport was marked as a physics step");
         craft.discard();
         test.succeed();
     }

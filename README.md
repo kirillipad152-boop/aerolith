@@ -165,6 +165,14 @@ aerodynamic panels, it keeps the uniform-flow approximation to bound CPU work.
 
 Operators can run `/aerolith testflight` to check live flight through unloaded chunks. The command finds an unloaded route,
 launches a one-block craft, checks its movement and a scheduled redstone lamp tick, then removes the test craft.
+Fast authoritative craft steps up to 512 blocks per tick are interpolated by updated clients while the craft is tracked
+and ticking there, rather than snapping at vanilla's 64-block threshold. This does not extend entity tracking range,
+stream terrain ahead, or make an unloaded route visible to a stationary player.
+Mounted players load terrain normally by default. An add-on can temporarily opt out with
+`CraftHandle.setPassengerChunkLoading(false)` while using `setLoadsChunks(false)` for the craft itself.
+The client keeps tracking the mount. Call `setPassengerChunkLoading(true)` before landing to resume terrain streaming.
+Dismounting restores the player's normal loading, and the setting is not saved. Terrain already loaded by someone else
+still exists and collides.
 
 On a loaded area an operator can create rafts with `/aerolith spawn <count> <x> <y> <z> [block]`. For example `/aerolith spawn 10000 1 1 1` creates separate one-block wooden bodies, and `/aerolith spawn 1 32 32 32 minecraft:stone` one raft of 32,768 blocks. The command works in batches and skips occupied and unloaded places. In a test world remove the result with `/kill @e[tag=aerolith_spawned]`.
 

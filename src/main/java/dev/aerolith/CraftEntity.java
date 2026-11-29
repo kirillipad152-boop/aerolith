@@ -77,6 +77,7 @@ public final class CraftEntity extends Entity {
             craft -> net.minecraft.world.level.EmptyBlockGetter.INSTANCE;
 
     private final double[] motion = {0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0};
+    private Vec3 longPhysicsPose;
     private final Quaternionf previousRotation = new Quaternionf();
     private final Quaternionf viewRotation = new Quaternionf();
     private Hull hull;
@@ -654,6 +655,7 @@ public final class CraftEntity extends Entity {
     @Override
     public void setPos(double x, double y, double z) {
         super.setPos(x, y, z);
+        if (longPhysicsPose != null && !longPhysicsPose.equals(position())) longPhysicsPose = null;
         if (sections != null) sections.update(this);
     }
 
@@ -751,10 +753,17 @@ public final class CraftEntity extends Entity {
         Quaternionf rotation = motionRotation();
         entityData.set(ROTATION, rotation);
         setPos(motion[0], motion[1], motion[2]);
+        double travelSquared = prior.distanceToSqr(position());
+        // These are bounded physical steps, not admin teleports or unbounded position corrections.
+        longPhysicsPose = travelSquared > 64 * 64 && travelSquared <= 512 * 512 ? position() : null;
         // A last pose can land after the chunk stops ticking, when vanilla would skip sending it.
         if (!prior.equals(position()) || !rotation.equals(priorRotation)) needsSync = true;
         if (isVehicle()) getPassengers().forEach(this::positionRider);
         HullCollisions.onPoseChanged(this, prior, priorRotation);
+    }
+
+    public boolean isLongPhysicsPose(Vec3 target) {
+        return target.equals(longPhysicsPose) && target.equals(position());
     }
 
     final CraftLoads loads = new CraftLoads();
@@ -762,6 +771,7 @@ public final class CraftEntity extends Entity {
     long touchedAt = Long.MIN_VALUE;
     private final List<Vec3[]> pushes = new ArrayList<>();
     private boolean loadsChunks;
+    private boolean passengerChunkLoading = true;
     private double flightSpeedLimit = DEFAULT_FLIGHT_SPEED;
 
     boolean loadsChunks() {
@@ -772,6 +782,14 @@ public final class CraftEntity extends Entity {
         loadsChunks = enabled;
     }
 
+    boolean passengerChunkLoading() {
+        return passengerChunkLoading;
+    }
+
+    void setPassengerChunkLoading(boolean enabled) {
+        passengerChunkLoading = enabled;
+    }
+
     double flightSpeedLimit() {
         return flightSpeedLimit;
     }
@@ -780,10 +798,16 @@ public final class CraftEntity extends Entity {
         flightSpeedLimit = limit;
     }
 
-    /** A flight craft is tracked independently of the world's chunk visibility. */
+    /** A tracked craft must still move and tick its passengers when there is no terrain on either side. */
     @Override
     public boolean isAlwaysTicking() {
-        return !level().isClientSide();
+        return true;
+    }
+
+    public static boolean skipsPassengerChunkLoading(Entity entity) {
+        return entity instanceof ServerPlayer player && player.isPassenger()
+                && player.getRootVehicle() instanceof CraftEntity craft && craft.level() == player.level()
+                && !craft.passengerChunkLoading();
     }
 
     /** The dimension saves the craft and its plot reference independently of entity region files. */
