@@ -64,5 +64,14 @@
   "message.aerolith.in_plot": "That area belongs to a craft.",
   "message.aerolith.fluid_outside": "Fluid can only be placed inside the craft.",
   "block.aerolith.physics_assembler": "Physics Assembler",
-  "message.aerolith.assembler_range": "Assembly range: %1$s blocks."
+  "message.aerolith.assembler_range": "Assembly range: %1$s blocks.",
+  "message.aerolith.exhaust_requires_client": "Run this command in game with the exhaust overlay available.",
+  "message.aerolith.exhaust_started": "Test nozzle fixed here for 60 seconds. It pushes players and craft without heat damage. Step aside to view it.",
+  "message.aerolith.exhaust_started_break": "Destructive test nozzle active for 60 seconds. It can burn players and destroy ordinary blocks without drops.",
+  "message.aerolith.exhaust_stopped": "Test nozzle switched off.",
+  "message.aerolith.exhaust_hud": "Exhaust: %s N | heat %s kW | wall-jet hits %s | %s",
+  "message.aerolith.exhaust_legend": "Purple: deflected gas · Brighter markers: more heating",
+  "message.aerolith.exhaust_complete": "complete",
+  "message.aerolith.exhaust_terrain_incomplete": "unloaded terrain",
+  "message.aerolith.exhaust_budget_exhausted": "budget exhausted"
 }

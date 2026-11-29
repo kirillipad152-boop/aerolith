@@ -64,5 +64,14 @@
   "message.aerolith.in_plot": "Эта область принадлежит аппарату.",
   "message.aerolith.fluid_outside": "Жидкость можно лить только внутрь аппарата.",
   "block.aerolith.physics_assembler": "Физический сборщик",
-  "message.aerolith.assembler_range": "Радиус сборки: %1$s блоков."
+  "message.aerolith.assembler_range": "Радиус сборки: %1$s блоков.",
+  "message.aerolith.exhaust_requires_client": "Выполните эту команду в игре с клиентом, поддерживающим оверлей струи.",
+  "message.aerolith.exhaust_started": "Сопло закреплено на 60 секунд. Струя толкает игроков и аппараты, но не обжигает. Отойдите в сторону, чтобы увидеть её.",
+  "message.aerolith.exhaust_started_break": "Разрушающая струя включена на 60 секунд. Она может обжечь игроков и разрушить обычные блоки без дропа.",
+  "message.aerolith.exhaust_stopped": "Тестовое сопло выключено.",
+  "message.aerolith.exhaust_hud": "Струя: %s Н | нагрев %s кВт | вторичных попаданий %s | %s",
+  "message.aerolith.exhaust_legend": "Фиолетовый — газ после удара · Ярче метка — сильнее нагрев",
+  "message.aerolith.exhaust_complete": "полный расчёт",
+  "message.aerolith.exhaust_terrain_incomplete": "есть незагруженные чанки",
+  "message.aerolith.exhaust_budget_exhausted": "лимит расчётов"
 }

@@ -435,15 +435,19 @@ final class Hull {
 
     /** As {@link #pick(Vec3, Vec3, double)}; with {@code fluids}, cells of pure fluid can be hit too, as a bucket does. */
     Pick pick(Vec3 origin, Vec3 direction, double reach, boolean fluids) {
-        Pick best = null;
         Vec3 end = origin.add(direction.scale(reach));
-        // Solid parts are found through the index; the rest are few.
-        for (int index : bodyBoxes.near(new AABB(origin, end).inflate(1.0e-6))) {
-            best = closer(best, parts.get(index), origin, end);
-        }
+        Pick best = pickSolid(origin, end);
         for (Part part : pickParts) best = closer(best, part, origin, end);
         if (fluids) {
             for (Part part : fluidParts) best = closer(best, part, origin, end);
+        }
+        return best;
+    }
+
+    Pick pickSolid(Vec3 origin, Vec3 end) {
+        Pick best = null;
+        for (int index : bodyBoxes.near(new AABB(origin, end).inflate(1.0e-6))) {
+            best = closer(best, parts.get(index), origin, end);
         }
         return best;
     }

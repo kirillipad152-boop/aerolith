@@ -125,6 +125,79 @@ AerolithApi.setFlightEnvironment(level, new FlightEnvironment(
 
 Planet gravity points toward the centre and falls off with distance squared above the surface. Air density falls exponentially above the reference altitude; above a planet, altitude means distance from its surface. `UniformGravity` sets any constant acceleration vector and `Atmosphere.uniform(...)` sets constant air density. `setWind(...)` controls ambient wind independently. In orbit use a higher craft speed limit as needed (circular speed is `sqrt(local gravity × distance from centre)`). Set the environment again when the level loads. These settings affect Aerolith crafts; vanilla players and mobs keep their own gravity.
 
+To change the air without touching gravity, water or wind, use `AerolithApi.setAtmosphere(level, profile)` for a
+new profile, or `AerolithApi.setAirDensity(level, kgPerCubicMeter)` to change only its reference density. For example,
+`setAirDensity(level, 0)` removes ambient air but does not turn off gravity. Read local density using
+`AerolithApi.getFlightEnvironment(level).airDensityAt(worldPosition)`. The new value is visible to exhaust samples
+immediately and is used for craft aerodynamics on the next physics step.
+
+### Experimental exhaust API
+
+On the server thread, describe a nozzle and sample it once per tick while it fires. A craft-mounted nozzle uses the
+craft's local coordinates and axis; a fixed nozzle uses `sampleWorldExhaust(level, jet)` with world coordinates.
+
+```java
+var jet = new ExhaustJet(outlet, axis, 0.12, Math.toRadians(10), 24,
+    20, 500, 1_000, 1_005); // radius, half-angle, range, kg/s, m/s, K, J/(kg·K)
+var sample = AerolithApi.sampleExhaust(level, craft, jet);
+```
+
+`ExhaustJet.merlinVacuum(outlet, axis)` is a preset based on the [published Merlin 1D Vacuum figures](https://en.wikipedia.org/wiki/SpaceX_Merlin#Merlin_1D_Vacuum):
+981 kN and 348 s. It uses 3,412.7 m/s of **effective** exhaust velocity (`Isp × g₀`) and about 287.5 kg/s of mass flow
+(`thrust / effective velocity`). The real local gas velocity is not the same thing: the effective value includes pressure
+thrust. The outlet shape and thermal inputs are game estimates, not measured Merlin data.
+
+The sample contains world-space segments. `Ray.deflections()` distinguishes the direct plume from the surface jets that
+can reach further blocks. At a solid hit the gas loses speed and deposits part of its sensible heat; the outgoing flow
+continues along the surface and carries the remaining thermal energy. Opposite branches of a head-on centre ray split
+the mass flow instead of doubling it. The plume is sampled across its widening cross-section with a Gaussian-weighted
+core. An individual block intercepts only its projected share of a wide stream tube. The gas is supplied by the nozzle,
+not the atmosphere, so it still pushes and heats in vacuum. The density at the nozzle is used as a proxy for how much
+ambient air confines the plume and mixes with it: in vacuum the spreading slope is up to 1.5× the 1.225 kg/m³ reference,
+and heat fades over a longer but still finite path (about 20.5 blocks vs. 15.2 for Merlin). Pointwise heating can be
+lower when the same flow covers more area. This is not a pressure or variable-density flow solver.
+Impacts expose the target, surface normal, momentum-change force in newtons,
+`availableHeatingWatts(surfaceKelvin)` (an upper bound for that hit), and `depositedHeatingWatts()` (the amount this model
+subtracts using a 20 °C reference surface). Sum deposited power, not available power, over multiple impacts. For a moving
+target, apply `forceNewtons().scale(0.05)` as an
+impulse at the ray endpoint via `queueLoad` if your add-on wants that effect. Sampling does not apply loads, create
+particles, consume fuel, change temperature, or apply the reaction force to the nozzle's own craft. `showExhaustOverlay`
+publishes a fresh frame to one nearby player. On the client thread, visual add-ons can call
+`AerolithClientApi.latestExhaustVisual()` for immutable world-space lines (including end radius and temperature) and
+per-block hotspots in watts. This works even if the built-in overlay is hidden; expired frames return an empty optional.
+
+`sample.players()` gives per-player force and heat from the direct and deflected flow. The drawn lines are axes of
+overlapping stream tubes, so players between the lines are still affected. An off-axis contact also checks for solid
+terrain or a hull shielding the player. `affectPlayersWithExhaust(level, sample, heatDamage)` optionally applies capped knockback and vanilla fire damage
+to exposed players. Only complete current samples are applied. Call once per nozzle per tick and pass `false` if the
+effect should not hurt players. Spectators are ignored, and the helper does not eject mounted players.
+
+For block destruction, choose how much heat the material absorbs and how much energy it takes to ablate it. Once that
+threshold is reached, `breakExhaustBlock(level, sample, ray)` removes a still-matching hit without dropping the target
+block. It rejects stale or incomplete samples, unbreakable blocks, block entities, and unloaded terrain. It is an
+environmental edit, not player mining; add-ons must check their own permissions before calling it. Terrain edits suppress
+neighbour updates to avoid requesting chunks, so do not rely on them to update neighbouring redstone or attachments.
+
+Nozzle sampling never requests terrain chunks. `TERRAIN_INCOMPLETE` means that it checked known surfaces, including
+craft there, but cannot guarantee what came first; do not treat this as a confirmed clear path. The per-level limit
+is 16 nonzero-flow queries and 600 reserved trace segments per tick. Each query uses at most 81 direct samples, two
+deflections, and a 64-block total path per branch (each deflected segment is at most 12 blocks). Excess work returns
+`BUDGET_EXHAUSTED`. The gas model also works in vacuum; it does not track persistent parcels, resolve shocks or conduct
+heat between blocks.
+
+Operators can aim at a wall or craft and run `/aerolith testexhaust`, then step sideways to view the fixed nozzle.
+Blue/orange shows the direct plume without/with hits, and purple shows deflected flow. On impacted blocks, brighter
+markers mean more deposited heat per second on a logarithmic scale; they are not a reading of the block's temperature.
+The HUD shows force, total deposited heat per second, and the count of further hits. The updated overlay needs the
+matching mod on the client and server.
+This mode pushes players and unanchored craft but does not break blocks or damage players. `/aerolith testexhaust break`
+enables destructive testing (including heat damage). The test keeps a bounded heat dose per exposed block, which cools
+instead of accumulating indefinitely. Use a test world. Both forms accept optional arguments in the order
+`<kg/s> <m/s> <kelvin>`.
+`/aerolith testexhaust merlin` uses the preset; `/aerolith testexhaust merlin break` also enables block destruction.
+`/aerolith testexhaust stop` stops the nozzle early; otherwise it stops after 1,200 ticks. The client can hide or show the
+debug view with `/aerolith exhaust off` or `/aerolith exhaust on`.
+
 ## Craft blocks are real blocks
 
 Each craft keeps its blocks as ordinary blocks in a separate dimension, `aerolith:plot`: a craft has a cell of its own, and the world inside it follows vanilla rules. So what works in the world works on a raft:

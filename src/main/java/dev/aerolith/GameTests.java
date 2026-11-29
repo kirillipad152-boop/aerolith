@@ -109,6 +109,13 @@ final class GameTests {
         add("sealedaircavityfloatsheavyhullandbreachingsinksit", "default", 320, false, AerolithGameTests::sealedAirCavityFloatsHeavyHullAndBreachingSinksIt);
         add("sparsediagonalhasnosealedair", "default", 100, false, AerolithGameTests::sparseDiagonalHasNoSealedAir);
         add("developerapiassemblescontrolsaerodynamicsandfiresevents", "default", 120, false, AerolithGameTests::developerApiAssemblesControlsAerodynamicsAndFiresEvents);
+        add("worldexhausthitsandablatesthefirstsurface", "aerolith_exhaust", 60, false, ExhaustGameTests::worldExhaust);
+        add("exhaustseesremotehullswithoutloadingterrain", "aerolith_exhaust", 60, false, ExhaustGameTests::remoteCraftExhaust);
+        add("deflectedexhaustheatsblocksaroundacorner", "aerolith_exhaust", 60, false, ExhaustGameTests::deflectedExhaust);
+        add("exhaustheatspreadsandfallswithdistance", "aerolith_exhaust", 60, true, ExhaustGameTests::exhaustHeatFootprint);
+        add("exhaustpushesplayersbutnotthroughwalls", "aerolith_exhaust", 60, false, ExhaustGameTests::exhaustPushesExposedPlayers);
+        add("exhaustaffectsplayersbetweenflowaxes", "aerolith_exhaust_volume", 60, false, ExhaustGameTests::exhaustActsBetweenLines);
+        add("exhaustrespondstoatmospheredensity", "aerolith_exhaust_density", 60, false, ExhaustGameTests::exhaustRespondsToAtmosphere);
         FUNCTIONS.register(bus);
         bus.addListener(GameTests::registerInstances);
     }

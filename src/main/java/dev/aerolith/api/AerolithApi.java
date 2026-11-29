@@ -122,6 +122,66 @@ public final class AerolithApi {
         return InternalApi.getFlightEnvironment(Objects.requireNonNull(level, "level"));
     }
 
+    /** Replaces only the atmosphere profile, without changing gravity, water density or wind. Call on the level thread. */
+    public static void setAtmosphere(ServerLevel level, FlightEnvironment.Atmosphere atmosphere) {
+        var current = getFlightEnvironment(level);
+        setFlightEnvironment(level, new FlightEnvironment(current.gravity(), atmosphere, current.waterDensity()));
+    }
+
+    /**
+     * Sets the air density in kg/m³ at the atmosphere's reference altitude, preserving its altitude and scale height.
+     * Zero is a vacuum and does not change gravity. Use {@link #setAtmosphere} to replace the entire profile.
+     */
+    public static void setAirDensity(ServerLevel level, double kilogramsPerCubicMeter) {
+        var current = getFlightEnvironment(level);
+        var profile = current.atmosphere();
+        setFlightEnvironment(level, new FlightEnvironment(current.gravity(),
+                new FlightEnvironment.Atmosphere(kilogramsPerCubicMeter, profile.referenceAltitude(), profile.scaleHeight()),
+                current.waterDensity()));
+    }
+
+    /**
+     * Experimental near-field nozzle sampling. Call on the server thread, at most once per nozzle per tick.
+     * Returns geometric rays and incident loads in SI units. Does not apply force, transfer heat or load terrain.
+     */
+    public static ExhaustSample sampleExhaust(ServerLevel level, CraftHandle source, ExhaustJet jet) {
+        return InternalApi.sampleExhaust(Objects.requireNonNull(level, "level"),
+                Objects.requireNonNull(source, "source"), Objects.requireNonNull(jet, "jet"));
+    }
+
+    /** Samples a fixed world-space nozzle using the same rules as {@link #sampleExhaust(ServerLevel, CraftHandle, ExhaustJet)}. */
+    public static ExhaustSample sampleWorldExhaust(ServerLevel level, ExhaustJet jet) {
+        return InternalApi.sampleExhaust(Objects.requireNonNull(level, "level"), null, Objects.requireNonNull(jet, "jet"));
+    }
+
+    /**
+     * Publishes a current sample to one nearby client, for its optional debug overlay or visual add-ons.
+     * A newer frame replaces it. This does not require the player's built-in overlay to be enabled.
+     */
+    public static boolean showExhaustOverlay(ServerPlayer observer, ExhaustSample sample) {
+        return InternalApi.showExhaustOverlay(Objects.requireNonNull(observer, "observer"), Objects.requireNonNull(sample, "sample"));
+    }
+
+    /**
+     * Ablates a still-matching hit block without drops. The add-on decides what thermal dose warrants removal.
+     * Only a complete sample from this dimension and tick is accepted. Unbreakable blocks, block entities and
+     * unloaded terrain are never removed by this helper. Call on the server thread.
+     */
+    public static boolean breakExhaustBlock(ServerLevel level, ExhaustSample sample, ExhaustSample.Ray ray) {
+        return InternalApi.breakExhaustBlock(Objects.requireNonNull(level, "level"), Objects.requireNonNull(sample, "sample"),
+                Objects.requireNonNull(ray, "ray"));
+    }
+
+    /**
+     * Applies capped knockback and, if enabled, Minecraft fire damage to exposed players in a complete current sample.
+     * Call once for each firing nozzle per tick on the server thread. Add-ons control when damage is permitted.
+     * Returns the number of eligible players in the sample.
+     */
+    public static int affectPlayersWithExhaust(ServerLevel level, ExhaustSample sample, boolean heatDamage) {
+        return InternalApi.affectPlayersWithExhaust(Objects.requireNonNull(level, "level"),
+                Objects.requireNonNull(sample, "sample"), heatDamage);
+    }
+
     /** Number of loaded crafts tracked in {@code level}'s physics world. */
     public static int getCraftCount(ServerLevel level) {
         Objects.requireNonNull(level, "level");

@@ -14,5 +14,6 @@ public final class Network {
         CraftCrack.register(registrar);
         PlotSync.register(registrar);
         AirflowTelemetry.register(registrar.versioned("2").optional());
+        ExhaustTelemetry.register(registrar.versioned("3").optional());
     }
 }

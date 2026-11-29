@@ -9,6 +9,8 @@ import javax.annotation.Nullable;
 import dev.aerolith.api.BlockPhysicsProperties;
 import dev.aerolith.api.CraftHandle;
 import dev.aerolith.api.CraftHit;
+import dev.aerolith.api.ExhaustJet;
+import dev.aerolith.api.ExhaustSample;
 import dev.aerolith.api.FlightEnvironment;
 import dev.aerolith.api.SurfacePreset;
 import net.minecraft.core.BlockPos;
@@ -110,6 +112,22 @@ public final class InternalApi {
 
     public static FlightEnvironment getFlightEnvironment(ServerLevel level) {
         return WorldPhysics.of(level).environment();
+    }
+
+    public static ExhaustSample sampleExhaust(ServerLevel level, @Nullable CraftHandle source, ExhaustJet jet) {
+        return ExhaustFlow.sample(level, source == null ? null : source.entity(), jet);
+    }
+
+    public static boolean showExhaustOverlay(ServerPlayer observer, ExhaustSample sample) {
+        return ExhaustTelemetry.send(observer, sample);
+    }
+
+    public static boolean breakExhaustBlock(ServerLevel level, ExhaustSample sample, ExhaustSample.Ray ray) {
+        return ExhaustFlow.breakBlock(level, sample, ray);
+    }
+
+    public static int affectPlayersWithExhaust(ServerLevel level, ExhaustSample sample, boolean heatDamage) {
+        return ExhaustFlow.affectPlayers(level, sample, heatDamage);
     }
 
     public static int craftCount(ServerLevel level) {

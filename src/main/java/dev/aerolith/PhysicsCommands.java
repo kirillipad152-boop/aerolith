@@ -48,6 +48,14 @@ final class PhysicsCommands {
                                 .executes(context -> spawn(context, BlockStateArgument.getBlock(context, "block").getState()))))))))
                 .then(Commands.literal("testflight").requires(s -> Commands.LEVEL_GAMEMASTERS.check(s.permissions()))
                         .executes(context -> FlightTest.start(context.getSource())))
+                .then(Commands.literal("testexhaust").requires(s -> Commands.LEVEL_GAMEMASTERS.check(s.permissions()))
+                        .executes(context -> ExhaustTest.start(context.getSource(), 20, 500, 1_000, false))
+                        .then(Commands.literal("merlin").executes(context -> ExhaustTest.startMerlin(context.getSource(), false))
+                                .then(Commands.literal("break").executes(context -> ExhaustTest.startMerlin(context.getSource(), true))))
+                        .then(Commands.literal("break").executes(context -> ExhaustTest.start(context.getSource(), 20, 500, 1_000, true))
+                                .then(exhaustParameters(true)))
+                        .then(Commands.literal("stop").executes(context -> ExhaustTest.stop(context.getSource())))
+                        .then(exhaustParameters(false)))
                 .then(Commands.literal("perf").requires(s -> net.minecraft.commands.Commands.LEVEL_GAMEMASTERS.check(s.permissions()))
                         .executes(context -> {
                             context.getSource().sendSuccess(() -> Component.literal(Perf.report("server.")), false);
@@ -81,6 +89,15 @@ final class PhysicsCommands {
                 .then(Commands.argument("z", DoubleArgumentType.doubleArg(-limit, limit)).executes(context ->
                         apply.applyAsInt(context, new Vec3(DoubleArgumentType.getDouble(context, "x"),
                                 DoubleArgumentType.getDouble(context, "y"), DoubleArgumentType.getDouble(context, "z")))))));
+    }
+
+    private static RequiredArgumentBuilder<CommandSourceStack, Double> exhaustParameters(boolean destructive) {
+        return Commands.argument("massFlow", DoubleArgumentType.doubleArg(0.01, 1_000))
+                .then(Commands.argument("speed", DoubleArgumentType.doubleArg(0.01, 5_000))
+                .then(Commands.argument("temperature", DoubleArgumentType.doubleArg(0, 5_000))
+                        .executes(context -> ExhaustTest.start(context.getSource(),
+                                DoubleArgumentType.getDouble(context, "massFlow"), DoubleArgumentType.getDouble(context, "speed"),
+                                DoubleArgumentType.getDouble(context, "temperature"), destructive))));
     }
 
     private static RequiredArgumentBuilder<CommandSourceStack, Integer> side(String name) {

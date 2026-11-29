@@ -99,7 +99,7 @@ final class AirflowStreamlines {
         });
     }
 
-    private static void line(VertexConsumer out, PoseStack.Pose pose, Vector3f position, Vector3f normal,
+    static void line(VertexConsumer out, PoseStack.Pose pose, Vector3f position, Vector3f normal,
             Vec3 from, Vec3 to, int before, int after, float width) {
         pose.transformNormal((float) (to.x - from.x), (float) (to.y - from.y), (float) (to.z - from.z), normal).normalize();
         vertex(out, pose, position, normal, from, before, width);

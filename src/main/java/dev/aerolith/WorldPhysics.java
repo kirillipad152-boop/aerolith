@@ -77,6 +77,22 @@ public final class WorldPhysics {
     private Vec3 wind = Vec3.ZERO;
     private FlightEnvironment environment = FlightEnvironment.NORMAL;
     private FlightEnvironment appliedEnvironment = FlightEnvironment.NORMAL;
+    private long exhaustTick = Long.MIN_VALUE;
+    private int exhaustSamples;
+    private int exhaustRays;
+
+    boolean claimExhaustSample(int rays) {
+        long now = level.getGameTime();
+        if (exhaustTick != now) {
+            exhaustTick = now;
+            exhaustSamples = 0;
+            exhaustRays = 0;
+        }
+        if (exhaustSamples >= 16 || exhaustRays + rays > 600) return false;
+        exhaustSamples++;
+        exhaustRays += rays;
+        return true;
+    }
 
     private record StepResult(double[] moved, double[] samples) {}
 
