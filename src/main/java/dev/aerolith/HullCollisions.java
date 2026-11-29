@@ -14,7 +14,9 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
@@ -259,6 +261,23 @@ public final class HullCollisions {
         return hull != null && overlapAt(box, craft.collisionPose(), hull.bodyBoxes) != null;
     }
 
+    static boolean placementIntersectsPlayer(CraftEntity craft, BlockPlaceContext context, BlockState state) {
+        BlockPos pos = context.getClickedPos();
+        var shape = state.getCollisionShape(context.getLevel(), pos);
+        if (shape.isEmpty()) return false;
+        BlockPos offset = pos.subtract(craft.plotOrigin());
+        Pose pose = craft.collisionPose();
+        List<AABB> boxes = shape.toAabbs().stream()
+                .map(box -> box.move(offset.getX() - 0.5, offset.getY() - 0.5, offset.getZ() - 0.5)).toList();
+        // Section queries miss real players in unloaded chunks; the server's level player list does not.
+        for (Player player : craft.level().players()) {
+            if (!player.isAlive() || player.isSpectator()) continue;
+            Hit overlap = overlapAt(player.getBoundingBox(), pose, boxes);
+            if (overlap != null && overlap.depth > EPS) return true;
+        }
+        return false;
+    }
+
     record Support(Entity entity, Vec3 point) {}
 
     /** The staff must not pull the floor supporting its holder, or the target follows its own motion. */
@@ -289,6 +308,14 @@ public final class HullCollisions {
         return craft.collisionPose().localPoint(world);
     }
 
+    static Vec3 deckBelow(CraftEntity craft, Player player, double distance) {
+        Sweep probe = new Sweep(player.getBoundingBox(), new Vec3(0, -distance, 0));
+        Hit floor = hitPose(probe, craft.collisionPose(), craft.collisionBoxes(), null);
+        if (!isFloor(floor)) return null;
+        double lift = floor.depth > 0 ? (floor.depth + EPS) / floor.normal.y : 0;
+        return player.position().add(0, lift - distance * floor.time, 0);
+    }
+
     public static void onPoseChanged(CraftEntity craft, Vec3 previousPos, Quaternionfc previousRot) {
         Crowd few = crowd;
         if (few != null && few.level == craft.level() && few.entities.isEmpty()) return;
@@ -306,8 +333,23 @@ public final class HullCollisions {
         int steps = Math.min(MAX_POSE_STEPS, (int) Math.ceil(travel / POSE_STEP));
         Pose before = new Pose(previousPos, previousRot);
         AABB region = before.worldBounds(local).minmax(craft.getBoundingBox()).inflate(angularTravel + SUPPORT_DISTANCE + EPS);
+        if (craft.fastVacuumDeck()) region = region.expandTowards(0, 2, 0);
         // On the client only the local player is moved here; other entities arrive from the server already carried.
-        List<Entity> nearby = entitiesNear(craft, region, entity -> eligible(entity)
+        List<Player> carried = List.of();
+        if (craft.fastVacuumDeck()) {
+            Pose after = craft.collisionPose();
+            for (Player player : craft.level().players()) {
+                if (eligible(player) && !CraftDeck.isCoasting(player) && (!craft.level().isClientSide() || player.isLocalPlayer())
+                        && (CraftDeck.attached(player) == craft || player.getBoundingBox().intersects(region))
+                        && carryDeckPlayer(craft, player, boxes, before, after)) {
+                    if (carried.isEmpty()) carried = new ArrayList<>();
+                    carried.add(player);
+                }
+            }
+        }
+        List<Player> deckPlayers = carried;
+        List<Entity> nearby = entitiesNear(craft, region, entity -> eligible(entity) && !deckPlayers.contains(entity)
+                && !(entity instanceof Player player && CraftDeck.isCoasting(player))
                 && (!craft.level().isClientSide() || entity instanceof net.minecraft.world.entity.player.Player p && p.isLocalPlayer()));
         if (nearby.isEmpty()) return;
 
@@ -318,6 +360,60 @@ public final class HullCollisions {
             for (Entity entity : nearby) carryOrPush(craft, entity, boxes, before, after, translation);
             before = after;
         }
+    }
+
+    private static boolean carryDeckPlayer(CraftEntity craft, Player player, List<AABB> boxes, Pose before, Pose after) {
+        CraftEntity attached = CraftDeck.attached(player);
+        if (attached != null && attached != craft) return false;
+        Sweep probe = new Sweep(player.getBoundingBox(), new Vec3(0, attached == craft ? -2 : -SUPPORT_DISTANCE, 0));
+        Hit floor = hitPose(probe, before, boxes, null);
+        Hit terrain = hitWorld(player, probe);
+        if (!isFloor(floor) || terrain != null && terrain.time <= floor.time + EPS) {
+            if (attached == craft) {
+                Vec3 relative = after.worldPoint(before.localPoint(player.position())).subtract(after.origin);
+                if (CraftDeck.startCoasting(player, craft, before, craft.deckStepAt(relative))) return true;
+                CraftDeck.attach(player, null);
+            }
+            return false;
+        }
+        CraftDeck.attach(player, craft);
+        Vec3 desired = after.worldPoint(before.localPoint(player.position())).subtract(player.position());
+        Vec3 accepted = safeCarry(player, new Sweep(player.getBoundingBox(), desired), craft, null);
+        player.setPos(player.position().add(accepted));
+        if (accepted.distanceToSqr(desired) > EPS) CraftDeck.attach(player, null);
+        if (player instanceof net.minecraft.server.level.ServerPlayer server) {
+            server.connection.resetPosition();
+            server.needsSync = true;
+        }
+        return true;
+    }
+
+    record CoastMovement(Vec3 displacement, boolean blocked) {}
+
+    static CoastMovement coastMovement(Player player, CraftDeck.Coast coast, Vec3 step) {
+        var craft = coast.craft;
+        Vec3 motion = step;
+        AABB box = player.getBoundingBox();
+        if (!craft.isRemoved()) {
+            Pose after = craft.collisionPose();
+            // A moving ship can cross the player's world sweep without getting any closer to the player.
+            Vec3 relative = coast.previousPose.worldPoint(after.localPoint(player.position().add(motion))).subtract(player.position());
+            Hit hit = hitPose(new Sweep(box, relative), coast.previousPose, craft.collisionBoxes(), null);
+            if (hit != null) {
+                // Clip against the moving surface in its own frame without discarding tangential inertia.
+                Vec3 advance = beforeContact(relative, hit);
+                Vec3 rest = relative.subtract(advance);
+                Vec3 slide = rest.subtract(hit.normal.scale(Math.min(0, rest.dot(hit.normal))));
+                Vec3 target = player.position().add(advance).add(slide);
+                if (overlapAt(box.move(target.subtract(player.position())), coast.previousPose, craft.collisionBoxes()) != null) {
+                    target = player.position().add(advance).add(hit.normal.scale(hit.depth + 2 * EPS));
+                }
+                motion = after.worldPoint(coast.previousPose.localPoint(target)).subtract(player.position());
+            }
+            coast.previousPose = after;
+        }
+        Vec3 accepted = safeCarry(player, new Sweep(box, motion), craft, null);
+        return new CoastMovement(accepted, !accepted.equals(motion));
     }
 
     private static void carryOrPush(CraftEntity craft, Entity entity, List<AABB> boxes, Pose before, Pose after, Vec3 translation) {
@@ -374,7 +470,8 @@ public final class HullCollisions {
     private static Vec3 safeCarry(Entity entity, Sweep path, CraftEntity craft, Hit ownHull) {
         if (negligible(path.motion)) return Vec3.ZERO;
         AABB swept = path.bounds;
-        if (!entity.level().isClientSide() && !entity.level().hasChunksAt(BlockPos.containing(swept.minX, swept.minY, swept.minZ),
+        if (!entity.level().isClientSide() && CraftDeck.attached(entity) == null
+                && !entity.level().hasChunksAt(BlockPos.containing(swept.minX, swept.minY, swept.minZ),
                 BlockPos.containing(swept.maxX, swept.maxY, swept.maxZ))) return Vec3.ZERO;
         Hit hit = earlier(ownHull, earlier(hitWorld(entity, path), hitCrafts(entity, path, craft)));
         return hit == null ? path.motion : beforeContact(path.motion, hit);

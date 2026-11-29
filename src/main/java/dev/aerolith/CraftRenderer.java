@@ -9,6 +9,7 @@ import net.minecraft.client.gui.components.debug.DebugScreenEntries;
 import net.minecraft.client.renderer.SubmitNodeCollector;
 import net.minecraft.client.renderer.block.dispatch.BlockStateModelPart;
 import net.minecraft.client.renderer.blockentity.state.BlockEntityRenderState;
+import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.entity.EntityRenderer;
 import net.minecraft.client.renderer.entity.EntityRendererProvider;
 import net.minecraft.client.renderer.entity.state.EntityRenderState;
@@ -43,6 +44,19 @@ final class CraftRenderer extends EntityRenderer<CraftEntity, CraftRenderer.Stat
     public State createRenderState() { return new State(); }
 
     @Override
+    public boolean shouldRender(CraftEntity craft, Frustum frustum, double camX, double camY, double camZ, float partialTick) {
+        // Vanilla measures range from the current tick, but the camera and hull are both between ticks.
+        Vec3 drawn = craft.tickCount == 0 ? craft.position() : craft.getPosition(partialTick);
+        Vec3 delta = craft.position().subtract(drawn);
+        var player = Minecraft.getInstance().player;
+        if (player != null && CraftDeck.isCoasting(player) && CraftDeck.attached(player) == craft
+                && drawn.distanceToSqr(camX, camY, camZ) <= CraftDeck.COAST_TRACKING_RANGE * CraftDeck.COAST_TRACKING_RANGE) {
+            return frustum.isVisible(getBoundingBoxForCulling(craft, partialTick).inflate(0.5));
+        }
+        return super.shouldRender(craft, frustum, camX + delta.x, camY + delta.y, camZ + delta.z, partialTick);
+    }
+
+    @Override
     protected AABB getBoundingBoxForCulling(CraftEntity craft, float partialTick) {
         AABB bounds = craft.renderBounds(partialTick);
         return AirflowOverlay.isActive(craft) && craft.hull() != null ? bounds.inflate(craft.hull().radius * 2 + 22) : bounds;
@@ -75,7 +89,7 @@ final class CraftRenderer extends EntityRenderer<CraftEntity, CraftRenderer.Stat
         }
         if (client.debugEntries.isCurrentlyEnabled(DebugScreenEntries.ENTITY_HITBOXES)) debug(craft, render.outlines);
         if (client.player != null && !TowStaffClient.holdsStaff(client.player) && !client.gui.hud.isHidden()
-                && craft.getBoundingBox().inflate(client.player.blockInteractionRange())
+                && craft.renderBounds(partialTick).inflate(client.player.blockInteractionRange())
                 .contains(client.player.getEyePosition(partialTick))) {
             var aimed = CraftClient.aimed(partialTick);
             if (aimed != null && aimed.craft() == craft) render.outlines.add(new Outline(aimed.target().pick().box().inflate(0.002), 0x99000000));

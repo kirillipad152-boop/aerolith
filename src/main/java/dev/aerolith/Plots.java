@@ -59,6 +59,7 @@ public final class Plots {
     static final ResourceKey<Level> DIMENSION = ResourceKey.create(Registries.DIMENSION,
             Identifier.fromNamespaceAndPath(Aerolith.ID, "plot"));
     static final Identifier DIMENSION_ID = DIMENSION.identifier();
+    static final ScopedValue<CraftEntity> PLACING_ON_CRAFT = ScopedValue.newInstance();
     private static final String TNT_CRAFT = "AerolithTntCraft";
     /** Plot writes keep neighbours untouched so a block keeps exactly the state it had. */
     static final int QUIET = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE | Block.UPDATE_SUPPRESS_DROPS;
@@ -68,6 +69,14 @@ public final class Plots {
     private static int populating = -1;
 
     private Plots() {}
+
+    public static ServerLevel placementLevel(ServerLevel playerLevel) {
+        return PLACING_ON_CRAFT.isBound() ? PLACING_ON_CRAFT.get().plotLevel() : playerLevel;
+    }
+
+    public static boolean placementIntersectsPlayer(net.minecraft.world.item.context.BlockPlaceContext context, BlockState state) {
+        return PLACING_ON_CRAFT.isBound() && HullCollisions.placementIntersectsPlayer(PLACING_ON_CRAFT.get(), context, state);
+    }
 
     /** The plot dimension; in the game-test server, which has no extra dimensions, a high region of its level stands in. */
     static ServerLevel level(MinecraftServer server) {

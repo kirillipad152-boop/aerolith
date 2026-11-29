@@ -24,7 +24,9 @@ abstract class CraftPositionMixin {
     }
 
     @WrapOperation(method = {"lambda$isInWall$0", "lambda$checkInsideBlocks$0", "getInBlockState",
-            "getBlockStateOnLegacy", "getBlockStateOn", "spawnSprintParticle", "applyEffectsFromBlocks(Ljava/util/List;)V"},
+            "getBlockStateOnLegacy", "getBlockStateOn", "spawnSprintParticle", "applyEffectsFromBlocks(Ljava/util/List;)V",
+            "move", "applyMovementEmissionAndPlaySound", "getOnPos(F)Lnet/minecraft/core/BlockPos;",
+            "getBlockJumpFactor", "getBlockSpeedFactor"},
             at = @At(value = "INVOKE",
             target = "Lnet/minecraft/world/level/Level;getBlockState(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;"))
     private BlockState aerolith$samplePassengerTerrainWithoutLoading(Level level, BlockPos pos, Operation<BlockState> original) {

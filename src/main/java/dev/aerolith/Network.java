@@ -7,8 +7,9 @@ public final class Network {
     private Network() {}
 
     public static void register(RegisterPayloadHandlersEvent event) {
-        var registrar = event.registrar("10");
+        var registrar = event.registrar("12");
         CraftClick.register(registrar);
+        CraftDeckMove.register(registrar);
         TowStaffInput.register(registrar);
         CraftCrack.register(registrar);
         PlotSync.register(registrar);

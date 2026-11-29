@@ -73,14 +73,14 @@ public interface CraftHandle {
     /** Enables or disables flight chunk loading for this craft; saved with the craft (server-only). */
     boolean setLoadsChunks(boolean enabled);
 
-    /** Whether mounted players request and receive terrain normally (server-side setting, on by default). */
+    /** Whether players riding this craft or on its fast vacuum deck request terrain normally (on by default). */
     boolean passengerChunkLoading();
 
     /**
      * Enables or suspends world chunk requests and terrain streaming for mounted players (server-only).
-     * This runtime setting applies while mounted and is independent of {@link #setLoadsChunks(boolean)}.
-     * Call with {@code true} to resume terrain, for example before landing. Dismounting restores normal
-     * player loading even if the setting stays off on the craft. The setting is not saved.
+     * It also applies to players walking on the deck during fast vacuum flight and is independent of
+     * {@link #setLoadsChunks(boolean)}. Call with {@code true} to resume terrain before landing.
+     * Leaving the craft restores normal player loading. The setting is not saved.
      */
     boolean setPassengerChunkLoading(boolean enabled);
 

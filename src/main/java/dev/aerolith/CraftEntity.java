@@ -70,6 +70,12 @@ public final class CraftEntity extends Entity {
             SynchedEntityData.defineId(CraftEntity.class, EntityDataSerializers.INT);
     private static final EntityDataAccessor<Vector3fc> STAFF_POINT =
             SynchedEntityData.defineId(CraftEntity.class, EntityDataSerializers.VECTOR3);
+    private static final EntityDataAccessor<Boolean> FAST_VACUUM_DECK =
+            SynchedEntityData.defineId(CraftEntity.class, EntityDataSerializers.BOOLEAN);
+    private static final EntityDataAccessor<Vector3fc> DECK_STEP =
+            SynchedEntityData.defineId(CraftEntity.class, EntityDataSerializers.VECTOR3);
+    private static final EntityDataAccessor<Vector3fc> DECK_SPIN =
+            SynchedEntityData.defineId(CraftEntity.class, EntityDataSerializers.VECTOR3);
     /** Set by the client to drop the copy of a craft's plot chunks when the craft goes away. */
     static volatile Consumer<CraftEntity> clientRelease = craft -> {};
     /** The client's view of a craft's plot blocks, for fluid flow; the server uses the plot level itself. */
@@ -607,6 +613,9 @@ public final class CraftEntity extends Entity {
         builder.define(ANCHORED, false);
         builder.define(STAFF_HOLDER, -1);
         builder.define(STAFF_POINT, new Vector3f());
+        builder.define(FAST_VACUUM_DECK, false);
+        builder.define(DECK_STEP, new Vector3f());
+        builder.define(DECK_SPIN, new Vector3f());
     }
 
     @Override
@@ -754,6 +763,14 @@ public final class CraftEntity extends Entity {
         entityData.set(ROTATION, rotation);
         setPos(motion[0], motion[1], motion[2]);
         double travelSquared = prior.distanceToSqr(position());
+        if (level() instanceof ServerLevel server) {
+            boolean fast = travelSquared > 64 * 64 && WorldPhysics.of(server).environment().airDensityAt(position()) == 0;
+            entityData.set(FAST_VACUUM_DECK, fast);
+            if (fast) {
+                entityData.set(DECK_STEP, velocityAt(position()).scale(0.05).toVector3f());
+                entityData.set(DECK_SPIN, angularVelocity().scale(0.05).toVector3f());
+            }
+        }
         // These are bounded physical steps, not admin teleports or unbounded position corrections.
         longPhysicsPose = travelSquared > 64 * 64 && travelSquared <= 512 * 512 ? position() : null;
         // A last pose can land after the chunk stops ticking, when vanilla would skip sending it.
@@ -805,9 +822,19 @@ public final class CraftEntity extends Entity {
     }
 
     public static boolean skipsPassengerChunkLoading(Entity entity) {
-        return entity instanceof ServerPlayer player && player.isPassenger()
-                && player.getRootVehicle() instanceof CraftEntity craft && craft.level() == player.level()
-                && !craft.passengerChunkLoading();
+        if (!(entity instanceof ServerPlayer player)) return false;
+        CraftEntity craft = player.getRootVehicle() instanceof CraftEntity vehicle ? vehicle : CraftDeck.attached(player);
+        return craft != null && craft.level() == player.level() && !craft.passengerChunkLoading();
+    }
+
+    public boolean fastVacuumDeck() {
+        return entityData.get(FAST_VACUUM_DECK);
+    }
+
+    Vec3 deckStepAt(Vec3 relative) {
+        var step = entityData.get(DECK_STEP);
+        var spin = entityData.get(DECK_SPIN);
+        return new Vec3(step.x(), step.y(), step.z()).add(new Vec3(spin.x(), spin.y(), spin.z()).cross(relative));
     }
 
     /** The dimension saves the craft and its plot reference independently of entity region files. */

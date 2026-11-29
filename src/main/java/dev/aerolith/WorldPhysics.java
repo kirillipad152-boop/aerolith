@@ -210,6 +210,7 @@ public final class WorldPhysics {
                 }
                 if (!physics.crafts.isEmpty()) Perf.end("server.physics", start);
             }
+            for (ServerPlayer player : level.players()) CraftDeck.tickCoast(player);
         }
     }
 
@@ -347,6 +348,12 @@ public final class WorldPhysics {
             }
         }
         markSavedStateChanged();
+    }
+
+    /** Land the old body's pending pose before a high-speed edit replaces its native id. */
+    void finishPoseBeforeHullEdit() {
+        collectStep();
+        applyLanded();
     }
 
     /** Re-registers a craft whose blocks changed; its pose and momentum are carried over from the craft entity. */

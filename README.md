@@ -170,9 +170,17 @@ and ticking there, rather than snapping at vanilla's 64-block threshold. This do
 stream terrain ahead, or make an unloaded route visible to a stationary player.
 Mounted players load terrain normally by default. An add-on can temporarily opt out with
 `CraftHandle.setPassengerChunkLoading(false)` while using `setLoadsChunks(false)` for the craft itself.
-The client keeps tracking the mount. Call `setPassengerChunkLoading(true)` before landing to resume terrain streaming.
-Dismounting restores the player's normal loading, and the setting is not saved. Terrain already loaded by someone else
-still exists and collides.
+The client keeps tracking the craft. Call `setPassengerChunkLoading(true)` before landing to resume terrain streaming.
+Leaving the craft restores the player's normal loading, and the setting is not saved. Terrain already loaded by someone
+else still exists and collides.
+
+In vacuum, players can step off a seat onto the deck while the craft is moving faster than 64 blocks per tick. Walking
+and jumping are relative to the deck, and the passenger terrain setting continues to apply until the player leaves the
+craft. Logging out while riding or on the fast deck keeps the craft in the world; reconnecting restores the mount at its
+current position if the craft still exists.
+In zero player gravity, moving off the deck on a fast vacuum flight inherits the velocity at the point of departure
+(including rotation). The player coasts independently when the craft changes course and can still use nearby craft
+blocks within ordinary reach. This does not set player gravity or provide thrusters.
 
 On a loaded area an operator can create rafts with `/aerolith spawn <count> <x> <y> <z> [block]`. For example `/aerolith spawn 10000 1 1 1` creates separate one-block wooden bodies, and `/aerolith spawn 1 32 32 32 minecraft:stone` one raft of 32,768 blocks. The command works in batches and skips occupied and unloaded places. In a test world remove the result with `/kill @e[tag=aerolith_spawned]`.
 

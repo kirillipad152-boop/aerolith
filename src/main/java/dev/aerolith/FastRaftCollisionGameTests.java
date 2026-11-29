@@ -3,20 +3,99 @@ package dev.aerolith;
 import java.util.List;
 import java.util.UUID;
 
+import dev.aerolith.api.FlightEnvironment;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.gametest.framework.GameTestHelper;
 import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
 import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerInputPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.util.ProblemReporter;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.Input;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.storage.TagValueInput;
+import net.minecraft.world.level.storage.TagValueOutput;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Quaternionf;
 
 public final class FastRaftCollisionGameTests {
+    @SuppressWarnings("removal")
+    public static void fastVacuumDeckWalksAndRestoresItsPassenger(GameTestHelper test) {
+        var level = test.getLevel();
+        var players = level.getServer().getPlayerList();
+        var physics = WorldPhysics.of(level);
+        var environment = physics.environment();
+        Vec3 origin = new Vec3(160_000.5, 200, 160_000.5);
+        CraftEntity craft = craft(test, origin, planks(BlockPos.ZERO), planks(new BlockPos(0, 0, 1)));
+        ServerPlayer player = test.makeMockServerPlayerInLevel();
+        ServerPlayer returning = null;
+        try {
+            physics.environment(FlightEnvironment.VACUUM);
+            craft.setPassengerChunkLoading(false);
+            test.assertTrue(player.startRiding(craft, true, false), "Player did not mount");
+            ackTeleport(player, 2);
+            player.connection.handleAcceptPlayerLoad(new ServerboundPlayerLoadedPacket());
+            pose(craft, origin.add(400, 0, 0), new Quaternionf());
+            player.connection.handlePlayerInput(new ServerboundPlayerInputPacket(new Input(false, false, false, false, false, true, false)));
+            test.assertTrue(CraftDeck.attached(player) == craft && !player.isPassenger(),
+                    "Shift could not dismount onto the deck in an unloaded chunk");
+            player.connection.handlePlayerInput(new ServerboundPlayerInputPacket(Input.EMPTY));
+            Vec3 feet = player.position().subtract(craft.position());
+            pose(craft, origin.add(800, 0, 0), new Quaternionf());
+            test.assertTrue(player.position().subtract(craft.position()).distanceToSqr(feet) < 1.0e-8, "Unloaded deck left the player behind");
+            new CraftDeckMove(craft.getId(), false, feet.add(0, 0, .2), 0, 0, true, false).apply(player);
+            test.assertTrue(Math.abs(player.getZ() - craft.getZ() - feet.z - .2) < 1.0e-4, "Local walking packet was not accepted");
+            test.assertFalse(WorldPhysics.chunkLoaded(level, player.blockPosition()), "Walking on the deck loaded a route chunk");
+            var stack = new ItemStack(Blocks.STONE);
+            player.setItemInHand(InteractionHand.MAIN_HAND, stack);
+            var target = new CraftEditing.Target(new Hull.Pick(planks(BlockPos.ZERO), Direction.UP, 1, null),
+                    new Vec3(0, .5, 0), new Vec3(0, -1, 0));
+            CraftEditing.use(player, craft, InteractionHand.MAIN_HAND, target);
+            test.assertTrue(!craft.cells().containsKey(new BlockPos(0, 1, 0)) && stack.getCount() == 1,
+                    "Placing into the walking player's hitbox in an unloaded chunk was accepted");
+
+            test.assertTrue(player.startRiding(craft, true, false), "Player did not remount");
+            var output = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, player.registryAccess());
+            player.saveWithoutId(output);
+            players.remove(player);
+            test.assertTrue(level.getEntity(craft.getUUID()) == craft, "Logging out removed the independently saved craft");
+            pose(craft, origin.add(1200, 0, 0), new Quaternionf());
+            returning = test.makeMockServerPlayerInLevel();
+            returning.loadAndSpawnParentVehicle(TagValueInput.create(ProblemReporter.DISCARDING, level.registryAccess(), output.buildResult()));
+            test.assertTrue(returning.getVehicle() == craft && Math.abs(returning.getX() - craft.getX()) < 2,
+                    "Returning player did not mount the same craft at its new pose");
+            returning.getAttribute(net.minecraft.world.entity.ai.attributes.Attributes.GRAVITY).setBaseValue(0);
+            returning.stopRiding();
+            returning.setPos(craft.position().add(1.1, 0.5, 0));
+            double[] state = craft.nativeState();
+            state[0] += 400;
+            state[7] = 8000;
+            double departureX = returning.getX();
+            craft.applyNative(state, 0);
+            test.assertTrue(CraftDeck.isCoasting(returning) && Math.abs(returning.getX() - departureX - 400) < 1e-4,
+                    "The player lost ship velocity on leaving the deck");
+            test.assertFalse(WorldPhysics.chunkLoaded(level, returning.blockPosition()), "EVA loaded a route chunk");
+            physics.environment(FlightEnvironment.NORMAL);
+            pose(craft, origin.add(2000, 0, -6), new Quaternionf());
+            test.assertFalse(craft.fastVacuumDeck(), "Fast flight outside vacuum enabled the deck frame");
+            test.assertTrue(CraftDeck.coast(returning).step.equals(new Vec3(400, 0, 0)),
+                    "A maneuver changed the already-departed player's velocity");
+        } finally {
+            if (returning != null) players.remove(returning);
+            if (!player.isRemoved()) players.remove(player);
+            craft.discard();
+            physics.environment(environment);
+        }
+        test.succeed();
+    }
+
     @SuppressWarnings("removal")
     public static void fastRaftPushesPlayersWithoutTunneling(GameTestHelper test) {
         Vec3 origin = origin(test);

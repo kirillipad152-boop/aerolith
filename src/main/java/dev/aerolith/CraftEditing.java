@@ -321,7 +321,7 @@ final class CraftEditing {
                 AssemblerItem.at(player, "obstructed", BlockPos.containing(worldCenter(craft, at.subtract(craft.plotOrigin()))));
                 return InteractionResult.CONSUME;
             }
-            InteractionResult placed = blockItem.place(context);
+            InteractionResult placed = ScopedValue.where(Plots.PLACING_ON_CRAFT, craft).call(() -> blockItem.place(context));
             if (placed.consumesAction()) craft.settle();
             return placed;
         }
@@ -393,6 +393,7 @@ final class CraftEditing {
         craft.clearDirty();
         ServerLevel plot = craft.plotLevel();
         if (plot == null) return;
+        if (craft.fastVacuumDeck()) WorldPhysics.of(level).finishPoseBeforeHullEdit();
         long begun = Perf.begin();
         List<CraftBlock> blocks = craft.cellBlocks(false);
         Perf.end("server.settle.cells", begun);

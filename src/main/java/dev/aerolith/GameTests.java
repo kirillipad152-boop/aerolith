@@ -98,6 +98,8 @@ final class GameTests {
         add("fastrafpushesplayerswithouttunneling", "default", 100, false, FastRaftCollisionGameTests::fastRaftPushesPlayersWithoutTunneling);
         add("fastspinningraftbeyondoldstepcappushesplayer", "default", 100, false, FastRaftCollisionGameTests::fastSpinningRaftBeyondOldStepCapPushesPlayer);
         add("tiltedfastrafpushesgroundedplayerforward", "default", 100, false, FastRaftCollisionGameTests::tiltedFastRaftPushesGroundedPlayerForward);
+        add("fastvacuumdeckwalksandrestoresitspassenger", "aerolith_vacuum_deck", 100, false,
+                FastRaftCollisionGameTests::fastVacuumDeckWalksAndRestoresItsPassenger);
         add("physicsassemblerblockmakessetsrangeandunmakesacraft", "default", 300, false, PhysicsGameTests::physicsAssemblerBlockMakesSetsRangeAndUnmakesACraft);
         add("boxindexfindsexactlywhatascanfinds", "default", 100, false, PhysicsGameTests::boxIndexFindsExactlyWhatAScanFinds);
         add("terrainclaimvisitsonlychangedtiles", "default", 100, false, PhysicsGameTests::terrainClaimVisitsOnlyChangedTiles);

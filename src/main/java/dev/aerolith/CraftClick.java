@@ -14,6 +14,8 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.network.handling.IPayloadContext;
@@ -67,9 +69,10 @@ public record CraftClick(boolean attack, boolean offHand, boolean pick, int craf
         CraftEditing.Located aimed = claimed(player, click, reach);
         if (aimed == null) aimed = CraftEditing.nearest(player.level(), eye, player.getViewVector(1f), reach, 1f, CraftEditing.aimsAtFluid(player));
         if (aimed == null) return;
-        HitResult world = player.pick(reach, 1f, false);
+        HitResult world = worldHit(player, eye, reach);
         // Something solid in front of the craft keeps the click for the world.
-        if (world.getType() == HitResult.Type.BLOCK && world.getLocation().distanceTo(eye) < aimed.target().pick().distance() - 0.3) return;
+        if (world != null && world.getType() == HitResult.Type.BLOCK
+                && world.getLocation().distanceTo(eye) < aimed.target().pick().distance() - 0.3) return;
 
         if (click.pick) {
             var block = aimed.target().pick().block();
@@ -90,6 +93,19 @@ public record CraftClick(boolean attack, boolean offHand, boolean pick, int craf
         } else {
             aimed.craft().interact(player, click.offHand ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND, aimed.target());
         }
+    }
+
+    private static HitResult worldHit(ServerPlayer player, Vec3 eye, double reach) {
+        if (!CraftEntity.skipsPassengerChunkLoading(player)) return player.pick(reach, 1f, false);
+        var level = player.level();
+        Vec3 to = eye.add(player.getViewVector(1f).scale(reach));
+        var clip = new ClipContext(eye, to, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player);
+        return BlockGetter.traverseBlocks(eye, to, clip, (context, pos) -> {
+            var chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+            if (chunk == null) return null;
+            var state = chunk.getBlockState(pos);
+            return level.clipWithInteractionOverride(eye, to, pos, context.getBlockShape(state, level, pos), state);
+        }, context -> null);
     }
 
     /** The client's choice, if the block is really there and the player could plausibly reach it. */

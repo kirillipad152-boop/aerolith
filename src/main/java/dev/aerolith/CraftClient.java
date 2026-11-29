@@ -31,9 +31,20 @@ public final class CraftClient {
     static CraftEditing.Located aimed(float partialTick) {
         Minecraft client = Minecraft.getInstance();
         if (client.player == null || client.level == null || client.player.isSpectator()) return null;
-        Vec3 eye = client.player.getEyePosition(partialTick);
-        CraftEditing.Located located = CraftEditing.nearest(client.level, eye, client.player.getViewVector(partialTick),
-                client.player.blockInteractionRange(), partialTick, CraftEditing.aimsAtFluid(client.player));
+        var player = client.player;
+        Vec3 eye = player.getEyePosition(partialTick);
+        Vec3 view = player.getViewVector(partialTick);
+        double reach = player.blockInteractionRange();
+        boolean fluids = CraftEditing.aimsAtFluid(player);
+        CraftEditing.Located located = CraftEditing.nearest(client.level, eye, view, reach, partialTick, fluids);
+        var deck = player.getRootVehicle() instanceof CraftEntity vehicle ? vehicle : CraftDeck.attached(player);
+        if (deck != null && !deck.isRemoved() && (deck.fastVacuumDeck() || CraftDeck.isCoasting(player))) {
+            // Its rendered hull can be hundreds of blocks away from the current pose in the spatial index.
+            var target = CraftEditing.target(deck, eye, view, reach, partialTick, fluids);
+            if (target != null && (located == null || target.pick().distance() < located.target().pick().distance())) {
+                located = new CraftEditing.Located(deck, target);
+            }
+        }
         if (located == null) return null;
         HitResult vanilla = client.hitResult;
         boolean boundingBoxOnly = vanilla instanceof EntityHitResult hit && hit.getEntity() instanceof CraftEntity;

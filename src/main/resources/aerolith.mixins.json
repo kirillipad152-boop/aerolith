@@ -4,6 +4,8 @@
   "package": "dev.aerolith.mixin",
   "compatibilityLevel": "JAVA_25",
   "mixins": [
+    "CraftDeckDismountMixin",
+    "CraftLogoutMixin",
     "CraftMotionSyncMixin",
     "CraftPassengerChunksMixin",
     "CraftPositionMixin",
@@ -18,13 +20,18 @@
     "LightEngineAccess",
     "PlayerCollisionMixin",
     "PlayerMovementPacketMixin",
+    "PlotBlockItemMixin",
     "PlotOpenersMixin",
+    "PlotPlacementCriterionMixin",
     "PlayerReachMixin",
     "ServerChunkCachePlotMixin",
     "ServerLevelAccess",
     "ServerLevelPlotMixin"
   ],
   "client": [
+    "CraftCoastClientMixin",
+    "CraftDeckClientMixin",
+    "CraftDeckLoadingMixin",
     "CraftMotionClientMixin",
     "CraftSectionVisibilityMixin",
     "LevelRendererMeshMixin",
