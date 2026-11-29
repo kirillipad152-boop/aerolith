@@ -110,4 +110,9 @@ impl Environment {
     pub fn has_vertical_gravity(self) -> bool {
         matches!(self.gravity, Gravity::Uniform(g) if g.x == 0. && g.z == 0. && g.y <= 0.)
     }
+
+    pub fn is_force_free(self) -> bool {
+        matches!(self.gravity, Gravity::Uniform(g) if g == Vec3::zeros())
+            && self.air_density == 0. && self.water_density == 0.
+    }
 }

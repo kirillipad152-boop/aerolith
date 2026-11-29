@@ -71,6 +71,67 @@ fn freefall_uses_si_and_advances_exactly_one_tick_per_call() {
 }
 
 #[test]
+fn isolated_vacuum_flight_does_not_force_supported_crafts_to_substep() {
+    let (mut world, _) = resting_world(&[]);
+    let mut flight = state(1000., 100., 0.);
+    flight[7] = 70.;
+    world.add_uniform(2, &flight, &CUBE, &[]).unwrap();
+    world.advance(ZERO).unwrap();
+    assert!(!world.bodies[world.crafts[&2].handle].is_enabled());
+    assert!(world.calm(ZERO), "a distant flight kept the contacts in fine mode");
+    let steps = world.profile.solver_steps;
+    let free = world.profile.free_four;
+    world.advance(ZERO).unwrap();
+    assert_eq!(world.profile.solver_steps - steps, 1);
+    assert_eq!(world.profile.free_four - free, 1);
+
+    world.set_environment(Environment::parse(&[0.; 10]).unwrap());
+    let free = world.profile.free_one;
+    let result = run(&mut world, 2, 1);
+    assert_eq!(world.profile.free_one - free, 1);
+    near(result[7], 70., 1.0e-10);
+}
+
+#[test]
+fn contact_free_flight_rejoins_the_solver_before_a_thin_wall_or_moving_hull() {
+    let mut world = World::default();
+    world.set_environment(Environment::parse(&[0.; 10]).unwrap());
+    world.set_terrain(1, &[70., 20., 0., 0.12, 2., 2., 0., 0.]).unwrap();
+    for (id, x, z, speed) in [(1, 0., 0., 400.), (2, 0., 60., 400.), (3, 140., 60., -400.)] {
+        world.add_uniform(id, &state(x, 20., z), &CUBE, &[]).unwrap();
+        world.set_speed_limit(id, 400.).unwrap();
+        world.set_linear_velocity(id, Vec3::new(speed, 0., 0.)).unwrap();
+    }
+    world.advance(ZERO).unwrap();
+    for id in 1..=3 {
+        assert!(!world.bodies[world.crafts[&id].handle].is_enabled(), "craft {id}");
+    }
+    near(world.bodies[world.crafts[&1].handle].translation().x, 20., 1.0e-9);
+    for _ in 0..8 {
+        world.advance(ZERO).unwrap();
+        let location = |id| world.bodies[world.crafts[&id].handle].translation().x;
+        assert!(location(1) < 70., "a craft tunneled through terrain");
+        assert!(location(2) + 0.95 <= location(3), "crafts passed through one another");
+    }
+    assert!(world.bodies[world.crafts[&1].handle].is_enabled());
+    assert!(world.bodies[world.crafts[&2].handle].is_enabled());
+}
+
+#[test]
+fn flight_bounds_account_for_rotation_around_an_offset_center_of_mass() {
+    let mut world = World::default();
+    world.set_flight_bounds(Vec3::new(-2000., 0., -2000.), Vec3::repeat(2000.)).unwrap();
+    let mut flight = state(0., 0., 0.);
+    flight[12] = 6.;
+    let mut hull = CUBE;
+    hull[0] = 100.;
+    world.add_uniform(1, &flight, &hull, &[]).unwrap();
+    world.set_terrain(1, &[100., 12., 0., 4., 1., 4., 0.8, 0.]).unwrap();
+    world.advance(ZERO).unwrap();
+    assert!(world.bodies[world.crafts[&1].handle].is_enabled());
+}
+
+#[test]
 fn vacuum_preserves_momentum_but_thrusters_still_work() {
     let mut world = World::default();
     let mut initial = state(0., 100., 0.);
@@ -155,6 +216,22 @@ fn a_wall_is_not_ground_and_a_new_load_or_missing_floor_requires_fine_steps() {
         first[8] * TICK - 0.5 * GRAVITY * TICK * (TICK + DT),
         1.0e-9,
     );
+}
+
+#[test]
+fn only_slow_supported_dry_hulls_can_share_contact_queries() {
+    let (mut w, _) = resting_world(&[]);
+    for _ in 0..8 {
+        w.advance(ZERO).unwrap();
+    }
+    w.set_linear_velocity(1, Vec3::x() * 3.).unwrap();
+    assert!(!w.calm(ZERO) && w.can_share_contact_queries(ZERO));
+    assert!(!w.can_share_contact_queries(Vec3::x()));
+    w.set_linear_velocity(1, Vec3::x() * 80.).unwrap();
+    assert!(!w.can_share_contact_queries(ZERO));
+    w.set_linear_velocity(1, Vec3::x() * 3.).unwrap();
+    w.set_terrain(1, &[]).unwrap();
+    assert!(!w.can_share_contact_queries(ZERO));
 }
 
 #[test]
@@ -1166,6 +1243,22 @@ fn wind_wakes_a_sleeping_hull() {
 }
 
 #[test]
+fn a_craft_on_stable_ground_can_sleep_in_steady_wind() {
+    let (mut w, _) = resting_world(&[0., 0.5, 0., 0., 1., 0., 0., 1.]);
+    let mild = Vec3::new(-2., 0., 0.);
+    for _ in 0..400 {
+        w.advance(mild).unwrap();
+    }
+    let handle = w.crafts[&1].handle;
+    assert!(w.bodies[handle].is_sleeping(), "unchanged wind kept a stable craft awake");
+    assert!(w.step(mild).unwrap().is_empty());
+    let wakes = w.profile.wakes;
+    w.advance(Vec3::new(-60., 0., 0.)).unwrap();
+    assert_eq!(w.profile.wakes, wakes + 1);
+    assert!(w.bodies[handle].linvel().x < 0.);
+}
+
+#[test]
 fn water_arriving_under_a_sleeping_hull_wakes_it() {
     let (mut w, _) = resting_world(&[]);
     for _ in 0..400 {
@@ -2125,6 +2218,25 @@ fn the_solver_is_held_to_the_tick_budget_and_let_go_again() {
     }
     assert_eq!(sweeps, MAX_ITERATIONS);
     assert_eq!(next_sweeps(MIN_ITERATIONS, 1.0, 0.0), MAX_ITERATIONS);
+}
+
+#[test]
+fn an_expired_contact_budget_still_solves_contacts_and_ccd() {
+    let mut w = World::default();
+    w.set_terrain(1, &[0., -0.5, 0., 20., 0.5, 20., 0.8, 0.,
+                       4., 3., 0., 0.1, 3., 20., 0.8, 0.]).unwrap();
+    for i in 0..16 {
+        let mut flight = state(0., 0.53 + (i / 8) as f64 * 1.025, (i % 8) as f64 * 1.025);
+        flight[7] = 80.;
+        w.add_uniform(i + 1, &flight, &CUBE, &[]).unwrap();
+    }
+    for _ in 0..30 {
+        w.advance_sampled(ZERO, &[], 1.0e-9).unwrap();
+    }
+    for craft in w.crafts.values() {
+        let at = w.bodies[craft.handle].translation();
+        assert!(at.x < 4. && at.y >= 0.45, "hull entered terrain: {at:?}");
+    }
 }
 
 #[test]

@@ -253,7 +253,7 @@ impl PhysicsPipeline {
 
         #[cfg(feature = "parallel")]
         {
-            use crate::dynamics::{IntraIslandGuard, INTRA_ISLAND_MIN_MANIFOLDS};
+            use crate::dynamics::{IntraIslandGuard, INTRA_ISLAND_MANIFOLDS_PER_WORKER};
             use crate::geometry::ContactManifold;
             use rayon::prelude::*;
             use std::sync::atomic::Ordering;
@@ -263,11 +263,11 @@ impl PhysicsPipeline {
             let manifold_indices = &self.manifold_indices[..];
             let joint_constraint_indices = &self.joint_constraint_indices[..];
 
-            let can_intra = rayon::current_num_threads() > 1
-                && solvers
-                    .iter()
-                    .enumerate()
-                    .any(|(id, _)| manifold_indices[id].len() >= INTRA_ISLAND_MIN_MANIFOLDS);
+            let threads = rayon::current_num_threads();
+            let team_min = INTRA_ISLAND_MANIFOLDS_PER_WORKER * threads;
+            // A two-worker team spends too much of a real-time step waiting at colour barriers.
+            let can_intra = (threads > 2 || threads == 2 && integration_parameters.contact_deadline.is_none())
+                && (0..num_islands).any(|id| manifold_indices[id].len() >= team_min);
             let intra_guard = if can_intra {
                 IntraIslandGuard::try_acquire()
             } else {
@@ -278,7 +278,7 @@ impl PhysicsPipeline {
             if intra_guard.is_some() {
                 enable_flush_to_zero!();
                 for (island_id, solver) in solvers.iter_mut().enumerate() {
-                    if manifold_indices[island_id].len() >= INTRA_ISLAND_MIN_MANIFOLDS {
+                    if manifold_indices[island_id].len() >= team_min {
                         let mut counters = Counters::new(false);
                         solver.init_and_solve_parallel(
                             island_id,
@@ -297,8 +297,7 @@ impl PhysicsPipeline {
             }
 
             let has_small = intra_guard.is_none()
-                || (0..num_islands)
-                    .any(|id| manifold_indices[id].len() < INTRA_ISLAND_MIN_MANIFOLDS);
+                || (0..num_islands).any(|id| manifold_indices[id].len() < team_min);
             if has_small {
                 let bodies = &std::sync::atomic::AtomicPtr::new(bodies as *mut _);
                 let manifolds = &std::sync::atomic::AtomicPtr::new(&mut manifolds as *mut _);
@@ -313,8 +312,7 @@ impl PhysicsPipeline {
                         .par_iter_mut()
                         .enumerate()
                         .filter(|(id, _)| {
-                            intra_guard.is_none()
-                                || manifold_indices[*id].len() < INTRA_ISLAND_MIN_MANIFOLDS
+                            intra_guard.is_none() || manifold_indices[*id].len() < team_min
                         })
                         .for_each(|(island_id, solver)| {
                             let bodies: &mut RigidBodySet =

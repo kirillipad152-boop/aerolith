@@ -8,7 +8,8 @@ use crate::dynamics::{IslandManager, RigidBodyHandle, RigidBodySet};
 use crate::geometry::{ContactManifold, ContactManifoldIndex};
 use crate::math::{Real, SIMD_WIDTH};
 
-pub(crate) const INTRA_ISLAND_MIN_MANIFOLDS: usize = 32;
+/// A fixed team synchronizes for every contact color of every sweep.
+pub(crate) const INTRA_ISLAND_MANIFOLDS_PER_WORKER: usize = 512;
 pub(crate) const MAX_WORKERS: usize = 16;
 const MAX_COLORS: usize = 128;
 const SPINS: u32 = 2000;

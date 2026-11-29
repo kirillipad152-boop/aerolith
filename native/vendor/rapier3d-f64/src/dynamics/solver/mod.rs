@@ -1,7 +1,7 @@
 // #[cfg(not(feature = "parallel"))]
 pub(crate) use self::island_solver::IslandSolver;
 #[cfg(feature = "parallel")]
-pub(crate) use self::parallel_colored::{IntraIslandGuard, INTRA_ISLAND_MIN_MANIFOLDS};
+pub(crate) use self::parallel_colored::{IntraIslandGuard, INTRA_ISLAND_MANIFOLDS_PER_WORKER};
 // #[cfg(feature = "parallel")]
 // pub(crate) use self::parallel_island_solver::{ParallelIslandSolver, ThreadContext};
 // #[cfg(feature = "parallel")]

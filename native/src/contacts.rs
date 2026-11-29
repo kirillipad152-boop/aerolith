@@ -88,6 +88,24 @@ impl Solids {
         }
     }
 
+    pub(super) fn may_overlap(&self, low: Vec3, high: Vec3) -> bool {
+        let overlaps = |s: &Solid| (0..3).all(|i| s.low[i] <= high[i] && low[i] <= s.high[i]);
+        if self.wide.iter().any(overlaps) {
+            return true;
+        }
+        if self.cells.is_empty() {
+            return false;
+        }
+        match Self::cells(&Solid { owner: 0, low, high }) {
+            Some(mut cells) => {
+                cells.any(|c| self.cells.get(&c).is_some_and(|list| list.iter().any(overlaps)))
+            }
+            None if self.cells.len() as f64 <= MAX_CELLS => self.cells.values().flatten().any(overlaps),
+            // shortcut: a large query over a large grid stays in Rapier; use a terrain hierarchy if this is common.
+            None => true,
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.cells.is_empty() && self.wide.is_empty()

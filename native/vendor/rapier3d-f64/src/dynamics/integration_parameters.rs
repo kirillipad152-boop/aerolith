@@ -1,6 +1,7 @@
 use crate::math::Real;
 use na::RealField;
 use std::num::NonZeroUsize;
+use std::time::Instant;
 
 #[cfg(doc)]
 use super::RigidBodyActivation;
@@ -103,6 +104,10 @@ pub struct IntegrationParameters {
     pub num_internal_stabilization_iterations: usize,
     /// AEROLITH: as many contact iterations at most, of either kind, where fewer leave more than the tolerance.
     pub max_internal_iterations: usize,
+    /// AEROLITH: after this time, stop refining contact impulses once the minimum sweeps have run.
+    /// Collision detection, integration and CCD are not subject to this deadline.
+    #[cfg_attr(feature = "serde-serialize", serde(skip))]
+    pub contact_deadline: Option<Instant>,
     /// AEROLITH: the most the last of them may change the relative velocity at a contact by.
     pub internal_velocity_tolerance: Real,
     /// Minimum number of dynamic bodies in each active island (default: `128`).
@@ -112,6 +117,10 @@ pub struct IntegrationParameters {
 }
 
 impl IntegrationParameters {
+    #[inline]
+    pub(super) fn contact_refinement_expired(&self, sweeps: usize) -> bool {
+        sweeps >= 4 && self.contact_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+    }
     /// The inverse of the time-stepping length, i.e. the steps per seconds (Hz).
     ///
     /// This is zero if `self.dt` is zero.
@@ -292,6 +301,7 @@ impl IntegrationParameters {
             num_internal_pgs_iterations: 1,
             num_internal_stabilization_iterations: 2,
             max_internal_iterations: 0,
+            contact_deadline: None,
             internal_velocity_tolerance: 0.0,
             num_additional_friction_iterations: 0,
             num_solver_iterations: NonZeroUsize::new(4).unwrap(),

@@ -41,8 +41,7 @@ impl Accelerator {
     /// Sweeps at least once, and then until a sweep changes the relative velocity at no contact by more than `tolerance`.
     fn run<const D: usize>(
         &mut self,
-        most: usize,
-        tolerance: Real,
+        params: &IntegrationParameters,
         contacts: &mut SolverConstraintsSet<ContactConstraintTypes>,
         vels: &mut [SolverVel<Real>],
     ) {
@@ -52,10 +51,13 @@ impl Accelerator {
         self.vel_direction.clear();
         let mut has_p = false;
         let mut last = Real::MAX;
-        for i in 1..=most {
+        for i in 1..=params.max_internal_iterations {
             let (changed, fastest) =
                 contacts.sweep_and_measure::<D>(vels, &mut self.one, &mut self.four, !has_p);
-            if i == most || fastest <= tolerance {
+            if i == params.max_internal_iterations
+                || fastest <= params.internal_velocity_tolerance
+                || params.contact_refinement_expired(i)
+            {
                 return;
             }
             if !has_p {
@@ -431,9 +433,6 @@ impl VelocitySolver {
         };
         let sync = TeamSync::new(threads, coord);
         let empty_multibodies = MultibodyJointSet::new();
-        let most = params.max_internal_iterations;
-        let tol = params.internal_velocity_tolerance;
-
         let run_worker = |tid: usize| {
             let _guard = WorkerPanicGuard(&sync);
             let mut gen = 0usize;
@@ -478,16 +477,15 @@ impl VelocitySolver {
                     });
                 }
 
-                for _pass in 0..4 {
+                for pass in 0..4 {
                     unsafe {
                         run_accel_parallel::<3>(
                             &sync,
                             &actx,
                             tid,
                             threads,
-                            most,
-                            tol,
-                            true,
+                            params,
+                            Some(pass),
                             &mut gen,
                         );
                     }
@@ -524,9 +522,8 @@ impl VelocitySolver {
                             &actx,
                             tid,
                             threads,
-                            most,
-                            tol,
-                            false,
+                            params,
+                            None,
                             &mut gen,
                         );
                     }
@@ -588,15 +585,14 @@ impl VelocitySolver {
             for _ in 0..params.num_internal_pgs_iterations {
                 joint_constraints.solve(&mut self.solver_vels, &mut self.generic_solver_vels);
             }
-            for _ in 0..4 {
+            for pass in 0..4 {
                 self.accelerator.run::<3>(
-                    params.max_internal_iterations,
-                    params.internal_velocity_tolerance,
+                    params,
                     contact_constraints,
                     &mut self.solver_vels,
                 );
                 // An impact is carried by contacts that had nothing to carry before.
-                if !contact_constraints.stiffen() {
+                if (pass >= 1 && params.contact_refinement_expired(4)) || !contact_constraints.stiffen() {
                     break;
                 }
             }
@@ -624,8 +620,7 @@ impl VelocitySolver {
                 contact_constraints.remove_bias();
                 // The unbiased sweeps solve the normal impulse only; friction is handled below.
                 self.accelerator.run::<1>(
-                    params.max_internal_iterations,
-                    params.internal_velocity_tolerance,
+                    params,
                     contact_constraints,
                     &mut self.solver_vels,
                 );
@@ -758,9 +753,8 @@ unsafe fn run_accel_parallel<const D: usize>(
     actx: &ParallelAccelCtx<'_>,
     tid: usize,
     threads: usize,
-    most: usize,
-    tol: Real,
-    do_stiffen: bool,
+    params: &IntegrationParameters,
+    stiffen_pass: Option<usize>,
     gen: &mut usize,
 ) {
     let plan = actx.plan;
@@ -792,7 +786,7 @@ unsafe fn run_accel_parallel<const D: usize>(
         };
     });
 
-    for iter in 1..=most {
+    for iter in 1..=params.max_internal_iterations {
         let action = sync.read_shared().sweep_action;
         let (beta, restart, init_p) = match action {
             SweepAction::Done => return,
@@ -900,10 +894,13 @@ unsafe fn run_accel_parallel<const D: usize>(
             }
 
             let s = &mut shared.state;
-            if iter == most || fastest <= tol {
-                if do_stiffen {
-                    shared.stiffen_more = actx.cptrs.stiffen_all();
-                }
+            if iter == params.max_internal_iterations
+                || fastest <= params.internal_velocity_tolerance
+                || params.contact_refinement_expired(iter)
+            {
+                shared.stiffen_more = stiffen_pass.is_some_and(|pass| {
+                    (pass == 0 || !params.contact_refinement_expired(4)) && actx.cptrs.stiffen_all()
+                });
                 shared.sweep_action = SweepAction::Done;
                 return;
             }

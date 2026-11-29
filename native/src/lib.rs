@@ -1,5 +1,5 @@
 //! One block is one meter. The pose is the craft reference origin; linear velocity is at its COM.
-//! Each 50 ms tick has four steps of motion. Contacts are looked for in each, or once a tick for slow, supported dry bodies.
+//! Each 50 ms tick has four steps of motion, or one for slow supported bodies or isolated vacuum coasts.
 //! COM motion defaults to 80 m/s; rotation is bounded by 30 rad/s and by the spin at which the farthest
 //! corner would turn at 80 m/s.
 
@@ -22,6 +22,7 @@ mod contacts;
 mod crafts;
 mod environment;
 mod fluids;
+mod free_flight;
 #[cfg(test)]
 mod tests;
 
@@ -273,7 +274,11 @@ struct Profile {
     forces: std::time::Duration,
     pipeline: std::time::Duration,
     rest: std::time::Duration,
+    flight: std::time::Duration,
     wakes: u32,
+    free_one: usize,
+    free_four: usize,
+    solver_steps: usize,
 }
 
 /// Shared by all worlds; leave cores for both the server tick and the client render thread.
@@ -324,6 +329,8 @@ struct World {
     water: fluids::WaterGrid,
     starts: Vec<(RigidBodyHandle, Pos, UnitQuaternion<f64>, f64, f64)>,
     flight_bounds: Option<(Vec3, Vec3)>,
+    flight: free_flight::Flight,
+    last_wind: Vec3,
     environment: Environment,
     fluid_scratch: fluids::Scratch,
     pipeline: PhysicsPipeline,
@@ -591,13 +598,24 @@ impl World {
 
     fn set_flaps(&mut self, id: i64, flaps: f64) -> Result<()> {
         bound([flaps], 0.0, 1.0, "flaps must be in [0, 1]")?;
-        self.craft_mut(id)?.flaps = flaps;
+        let craft = self.craft_mut(id)?;
+        let changed = craft.flaps != flaps;
+        craft.flaps = flaps;
+        if changed && self.last_wind != Vec3::zeros() {
+            self.wake(id)?;
+        }
         Ok(())
     }
 
     fn set_controls(&mut self, id: i64, pitch: f64, yaw: f64, roll: f64) -> Result<()> {
         bound([pitch, yaw, roll], -1.0, 1.0, "controls must be in [-1, 1]")?;
-        self.craft_mut(id)?.angular_target = Vec3::new(-pitch, yaw, roll);
+        let craft = self.craft_mut(id)?;
+        let target = Vec3::new(-pitch, yaw, roll);
+        let changed = target != craft.angular_target;
+        craft.angular_target = target;
+        if changed && self.last_wind != Vec3::zeros() {
+            self.wake(id)?;
+        }
         Ok(())
     }
 
@@ -746,7 +764,7 @@ impl World {
                 craft.air_loads.clear();
             }
         }
-        self.advance_sampled(wind, watch)?;
+        self.advance_sampled(wind, watch, *TICK_BUDGET)?;
         let mut output = vec![0.];
         self.write_poses(&mut output);
         output[0] = (output.len() - 1) as f64;
@@ -782,19 +800,20 @@ impl World {
             && self.crafts.values().all(|craft| {
                 let body = &self.bodies[craft.handle];
                 craft.frozen.is_some()
+                    || !body.is_enabled()
                     || body.is_sleeping()
                     || (craft.throttle == 0.0
                         && craft.loads.is_empty()
                         && body.linvel().norm() + body.angvel().norm() * craft.radius < CALM_SPEED
-                        && self.supported(body)
+                        && Self::supported(&self.narrow_phase, body)
                         && (self.environment.water_density == 0.
                             || !self.water.near(body.center_of_mass().coords, craft.radius)))
             })
     }
 
-    fn supported(&self, body: &RigidBody) -> bool {
+    fn supported(narrow_phase: &NarrowPhase, body: &RigidBody) -> bool {
         body.colliders().iter().any(|&col| {
-            self.narrow_phase.contact_pairs_with(col).any(|pair| {
+            narrow_phase.contact_pairs_with(col).any(|pair| {
                 pair.has_any_active_contact
                     && pair.manifolds.iter().any(|m| {
                         let up = if pair.collider2 == col {
@@ -808,36 +827,114 @@ impl World {
         })
     }
 
-    fn advance(&mut self, wind: Vec3) -> Result<()> {
-        self.advance_sampled(wind, &[])
+    fn can_share_contact_queries(&self, wind: Vec3) -> bool {
+        !self.dirty
+            && wind == Vec3::zeros()
+            && self.environment == Environment::default()
+            && self.crafts.values().all(|craft| {
+                let body = &self.bodies[craft.handle];
+                if craft.frozen.is_some() || !body.is_enabled() || body.is_sleeping() {
+                    return true;
+                }
+                let half_tick = TICK / 2.;
+                let speed = body.linvel().norm() + body.angvel().norm() * craft.radius;
+                // Each contact query covers two integrations only for slow, dry hulls already on support.
+                (speed + GRAVITY * half_tick) * half_tick <= (craft.thin * 0.25).min(0.125)
+                    && craft.throttle == 0.
+                    && craft.loads.is_empty()
+                    && Self::supported(&self.narrow_phase, body)
+                    && !self.water.near(body.center_of_mass().coords, craft.radius + 0.125)
+            })
     }
 
-    fn advance_sampled(&mut self, wind: Vec3, watch: &[i64]) -> Result<()> {
+    fn advance(&mut self, wind: Vec3) -> Result<()> {
+        self.advance_sampled(wind, &[], *TICK_BUDGET)
+    }
+
+    fn advance_sampled(&mut self, wind: Vec3, watch: &[i64], budget: f64) -> Result<()> {
         bound(
             wind.iter().copied(),
             -MAX_MEDIUM_SPEED,
             MAX_MEDIUM_SPEED,
             "wind out of range",
         )?;
+        let wind_changed = wind != self.last_wind;
+        self.last_wind = wind;
         for craft in self.crafts.as_mut_slice() {
             craft.moved = false;
             let body = &self.bodies[craft.handle];
             if craft.frozen.is_none()
                 && body.is_sleeping()
-                    && ((wind != Vec3::zeros() && self.environment.air_density_at(body.center_of_mass().coords) > 0.)
-                        || craft.throttle != 0.0
-                        || (self.environment.water_density > 0. && self
-                            .water
-                            .changed_near(body.center_of_mass().coords, craft.radius)))
+                && (craft.throttle != 0.0
+                    || (self.environment.water_density > 0. && self
+                        .water
+                        .changed_near(body.center_of_mass().coords, craft.radius))
+                    || ((wind_changed || wind != Vec3::zeros())
+                        && self.environment.air_density_at(body.center_of_mass().coords) > 0.
+                        && (wind_changed || !Self::supported(&self.narrow_phase, body))))
             {
                 self.bodies[craft.handle].wake_up(true);
                 self.profile.wakes += 1;
             }
         }
         let tick_start = std::time::Instant::now();
-        let substeps = if self.calm(wind) { 1 } else { SUBSTEPS };
+        let profiling = *self
+            .profile
+            .enabled
+            .get_or_insert_with(|| std::env::var_os("AEROLITH_PROFILE").is_some());
+        let mut membership_changed = false;
+        let mut has_free = false;
+        if self.crafts.values().any(|craft| {
+            let body = &self.bodies[craft.handle];
+            !body.is_enabled() || craft.frozen.is_none() && !body.is_sleeping()
+        }) {
+            let crafts = self.crafts.as_mut_slice();
+            self.flight.prepare(
+                crafts,
+                &self.bodies,
+                &self.contacts.ground,
+                &self.water,
+                self.environment,
+                self.flight_bounds,
+            );
+            for (index, craft) in crafts.iter_mut().enumerate() {
+                let free = self.flight.is_free(index);
+                if self.bodies[craft.handle].is_enabled() == free {
+                    self.bodies[craft.handle].set_enabled(!free);
+                    membership_changed = true;
+                }
+                if free {
+                    has_free = true;
+                    let steps = free_flight::advance(
+                        self.bodies.disabled_motion_mut(craft.handle).unwrap(),
+                        craft,
+                        &self.water,
+                        self.environment,
+                        wind,
+                        self.flight_bounds,
+                        &mut self.fluid_scratch,
+                        watch.binary_search(&craft.id).is_ok(),
+                    )?;
+                    if steps == 1 {
+                        self.profile.free_one += 1;
+                    } else {
+                        self.profile.free_four += 1;
+                    }
+                }
+            }
+        }
+        if profiling {
+            self.profile.flight += tick_start.elapsed();
+        }
+        let substeps = if self.calm(wind) {
+            1
+        } else if budget > 0. && self.crafts.len() >= 384 && self.can_share_contact_queries(wind) {
+            2
+        } else {
+            SUBSTEPS
+        };
         let dt = TICK / substeps as f64;
-        let params = IntegrationParameters {
+        let mut params = IntegrationParameters {
             dt,
             num_solver_iterations: NonZeroUsize::new(SUBSTEPS / substeps)
                 .unwrap_or(NonZeroUsize::MIN),
@@ -852,16 +949,14 @@ impl World {
             ..Default::default()
         };
         let start = &mut self.starts;
-        let profiling = *self
-            .profile
-            .enabled
-            .get_or_insert_with(|| std::env::var_os("AEROLITH_PROFILE").is_some());
+        let mut asleep = Vec::new();
         let mut mark = std::time::Instant::now();
-        let dirty = std::mem::take(&mut self.dirty);
+        let dirty = std::mem::take(&mut self.dirty) || membership_changed;
         for sub in 0..substeps {
             start.clear();
             for craft in self.crafts.as_mut_slice() {
-                if craft.frozen.is_some() || self.bodies[craft.handle].is_sleeping() {
+                let body = &self.bodies[craft.handle];
+                if craft.frozen.is_some() || !body.is_enabled() || body.is_sleeping() {
                     continue;
                 }
                 let body = &mut self.bodies[craft.handle];
@@ -879,7 +974,8 @@ impl World {
                 // Foreseen contacts stop a body at the surface, but only along its linear path. The exact sweep rebuilds a
                 // tree of every collider in the world and ignores shorter moves than this anyway.
                 let sweep = body.linvel().norm() + body.angvel().norm() * craft.radius;
-                body.enable_ccd(sweep * dt >= craft.thin);
+                // With shared queries Rapier also considers accelerations from the contact solve itself.
+                body.enable_ccd(substeps == 2 || sweep * dt >= craft.thin);
             }
             if profiling {
                 self.profile.forces += mark.elapsed();
@@ -889,7 +985,32 @@ impl World {
             if start.is_empty() && !(dirty && sub == 0) {
                 break;
             }
+            // A body woken by an impact must respect the same travel bound used to keep
+            // the remote craft out of this solve, even on the substep that wakes it.
+            if has_free {
+                asleep.clear();
+                for craft in self.crafts.values().filter(|c| c.frozen.is_none()) {
+                    let body = &self.bodies[craft.handle];
+                    if body.is_enabled() && body.is_sleeping() {
+                        asleep.push((
+                            craft.handle,
+                            *body.center_of_mass(),
+                            *body.rotation(),
+                            craft.max_speed,
+                            craft.max_spin,
+                        ));
+                    }
+                }
+            }
+            if budget > 0. {
+                params.contact_deadline = Some(
+                    tick_start + std::time::Duration::from_secs_f64(
+                        budget * (sub + 1) as f64 / substeps as f64,
+                    ),
+                );
+            }
             // Gravity is among the forces of each body, which are weighed against what carries it.
+            self.profile.solver_steps += 1;
             with_workers(start.len(), || {
                 self.pipeline.step(
                     &Vec3::zeros(),
@@ -913,10 +1034,12 @@ impl World {
             }
             for &(handle, com, rotation, max_speed, max_spin) in start.iter() {
                 let body = &mut self.bodies[handle];
-                cap_velocities(body, max_speed, max_spin)?;
-                cap_motion(body, com, rotation, dt, max_speed, max_spin)?;
-                if let Some((min, max)) = self.flight_bounds {
-                    constrain_to_world(body, com.coords - rotation * body.local_center_of_mass().coords, min, max);
+                finish_motion(body, com, rotation, dt, max_speed, max_spin, self.flight_bounds)?;
+            }
+            for &(handle, com, rotation, max_speed, max_spin) in &asleep {
+                if !self.bodies[handle].is_sleeping() {
+                    let body = &mut self.bodies[handle];
+                    finish_motion(body, com, rotation, dt, max_speed, max_spin, self.flight_bounds)?;
                 }
             }
             if profiling {
@@ -924,7 +1047,7 @@ impl World {
                 mark = std::time::Instant::now();
             }
         }
-        self.sweeps.0 = next_sweeps(self.sweeps.0, tick_start.elapsed().as_secs_f64(), *TICK_BUDGET);
+        self.sweeps.0 = next_sweeps(self.sweeps.0, tick_start.elapsed().as_secs_f64(), budget);
         self.water.forget_changes();
         self.crafts
             .as_mut_slice()
@@ -943,13 +1066,17 @@ impl World {
                     calm = calm.min(body.activation().time_since_can_sleep);
                 }
                 eprintln!(
-                    "NATIVE wakes={} bodies={} colliders={} awake={} fastest={:.4} m/s least_calm_s={:.2} forces={:.3} ms pipeline={:.3} ms caps={:.3} ms per tick",
+                    "NATIVE wakes={} bodies={} colliders={} contact_awake={} free_one={} free_four={} contact_steps={} fastest={:.4} m/s least_calm_s={:.2} flight={:.3} ms forces={:.3} ms pipeline={:.3} ms caps={:.3} ms per tick",
                     self.profile.wakes,
                     self.crafts.len(),
                     self.colliders.len(),
                     self.islands.active_dynamic_bodies().len(),
+                    p.free_one,
+                    p.free_four,
+                    p.solver_steps,
                     fastest,
                     calm,
+                    per(p.flight),
                     per(p.forces),
                     per(p.pipeline),
                     per(p.rest)
@@ -962,6 +1089,28 @@ impl World {
         }
         Ok(())
     }
+}
+
+fn finish_motion(
+    body: &mut RigidBody,
+    com: Pos,
+    rotation: UnitQuaternion<f64>,
+    dt: f64,
+    max_speed: f64,
+    max_spin: f64,
+    bounds: Option<(Vec3, Vec3)>,
+) -> Result<()> {
+    cap_velocities(body, max_speed, max_spin)?;
+    cap_motion(body, com, rotation, dt, max_speed, max_spin)?;
+    if let Some((min, max)) = bounds {
+        constrain_to_world(
+            body,
+            com.coords - rotation * body.local_center_of_mass().coords,
+            min,
+            max,
+        );
+    }
+    Ok(())
 }
 
 fn mass_properties(boxes: &[[f64; 7]]) -> Result<MassProperties> {

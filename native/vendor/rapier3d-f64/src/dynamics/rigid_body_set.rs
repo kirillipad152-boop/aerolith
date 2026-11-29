@@ -178,6 +178,12 @@ impl RigidBodySet {
         self.bodies.get(handle.0)
     }
 
+    /// AEROLITH: Advance the motion of a disabled body without queuing a collider update.
+    /// Do not change its enabled state, attachments, or mass through this reference.
+    pub fn disabled_motion_mut(&mut self, handle: RigidBodyHandle) -> Option<&mut RigidBody> {
+        self.bodies.get_mut(handle.0).filter(|body| !body.is_enabled())
+    }
+
     /// Gets a mutable reference to the rigid-body with the given handle.
     #[cfg(not(feature = "dev-remove-slow-accessors"))]
     pub fn get_mut(&mut self, handle: RigidBodyHandle) -> Option<&mut RigidBody> {

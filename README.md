@@ -95,7 +95,10 @@ overrides = ["minecraft:packed_ice=0.015", "minecraft:oak_planks=0.82"]
 - **Water:** the submerged volume and its centre give the buoyancy force `rho*g*V` and its moment. Sealed interior air adds displacement without adding collision shapes or drag on the air itself. Breaching a sealed hull removes that extra displacement. Sealing is tested on block cells, not every crack in a partial shape. The model does not simulate progressive flooding, ballast or waves.
 - **Integration:** a game tick is `0.05 s`. For fast collisions, loads and water the engine uses four substeps of `0.0125 s`. If all active bodies move slowly on dry support with no extra load, the solver may take a single contact step. Sleeping bodies wake from a push, wind, or a change of support or water. `/tick freeze` pauses simulation. The default linear limit is `80 m/s`; add-ons can raise it. Spin remains limited to `30 rad/s` and `80 m/s` at the edge from rotation alone. Movement respects the world border and Minecraft's entity coordinate range. With 48 or more active bodies, work can be split across up to eight workers, leaving two cores for the game by default.
 - **Off the server tick:** physics computes on a worker; the server applies completed poses. If a step is late, the tick waits at most 15 ms at that point, then keeps the last pose until the step is ready. Immediate edits or API impulses can still wait for the in-flight step. Use `-Daerolith.syncPhysics=true` to wait for every step before the server tick continues.
-- **Solver budget:** if an engine step exceeds 35 ms, the next one gets fewer contact sweeps, down to 16 per run, and gets them back when there is headroom. This is a quality/work trade-off under load, not a hard limit on tick time. Set `AEROLITH_TICK_BUDGET_MS=0` to disable it or `AEROLITH_THREADS=1` to run the solver without a worker pool.
+- **Solver budget:** the 35 ms target is divided among the physics substeps. Once a substep uses its share, the solver stops refining after at least four contact sweeps per pass (or earlier if converged). Contact detection, integration and CCD still run. If the full step exceeds the target, the next one starts with a lower sweep cap. This is a quality/work trade-off, not a hard limit on tick time. Set `AEROLITH_TICK_BUDGET_MS=0` to disable it or `AEROLITH_THREADS=1` to run the solver without a worker pool.
+- **Busy ground scenes:** slow dry hulls already on a support can reuse each contact query for two integrations in large,
+  time-budgeted scenes. Motion still has four integrations per tick; fast or thin hulls, changed terrain, loads, thrust,
+  water, and nonstandard flight environments fall back to the finer queries when this shortcut would not be safe.
 
 ### Add-on API
 
@@ -170,6 +173,10 @@ On an empty flat area **in a test world** take a baseline: run `/aerolith perf r
 - In the report `server.tick` measures the server tick (budget: **50 ms** at 20 TPS); `server.native-step` measures the physics worker, not additional time on the server tick. `server.late` counts the ticks that continued without a new pose, and `server.terrain` measures collider and water updates. Look at `n`, `avg` and `worst` separately for the fall and at rest. Synchronous creation is shown as `Spawn`.
 - `/aerolithperf` measures the CPU time of preparing the crafts for drawing, not FPS and not GPU time. It prints and resets only client-side measurements.
 - `AEROLITH_BENCH=1 ./gradlew runGameTestServer` runs four scenarios without a client, including one 60×60 raft. The results are in the server log. `AEROLITH_PROFILE=1` at server start enables detailed Rust engine timings on stderr; leave it off when comparing ordinary performance.
+- A craft out of reach of loaded terrain, water and every other hull advances without the contact solver. Flight still
+  uses four substeps for forces and rotation; unpowered, non-spinning coasts in zero gravity and vacuum use one. Any
+  potential contact returns the hull to Rapier before the tick runs. A parked hull supported by contacts can sleep in
+  steady wind and wakes when the wind, support or load changes. This does not load any world chunks.
 - To measure the Rust side alone: `cargo test --release --locked --manifest-path native/Cargo.toml bench_rafts -- --ignored --nocapture`.
 - For dense active contacts between one-block rafts, compile `tools/CubeRaftsBench.java` against the mod JAR and run it with JDK 25:
   ```sh
