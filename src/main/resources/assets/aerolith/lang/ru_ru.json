@@ -73,5 +73,16 @@
   "message.aerolith.exhaust_legend": "Фиолетовый — газ после удара · Ярче метка — сильнее нагрев",
   "message.aerolith.exhaust_complete": "полный расчёт",
   "message.aerolith.exhaust_terrain_incomplete": "есть незагруженные чанки",
-  "message.aerolith.exhaust_budget_exhausted": "лимит расчётов"
+  "message.aerolith.exhaust_budget_exhausted": "лимит расчётов",
+  "message.aerolith.gas_on": "Оверлей газа включён: крестики — ячейки с давлением (красные), разрежением (синие) или жаром (жёлтые); рамка — считаемый объём.",
+  "message.aerolith.gas_off": "Оверлей газа выключен.",
+  "message.aerolith.gas_hud": "Газ: сопел %s, объёмов %s | потоки %s мс | основной поток %s мс | лимит %s мс | отказано %s",
+  "message.aerolith.gas_none": "В радиусе 96 блоков нет газового расчёта (его запускает работающий двигатель).",
+  "message.aerolith.gas_nozzle": "№%s (сопел %s) %s | у сопла %s кПа | пик %s кПа | ячеек %s | шаг %s мс | объём %s×%s×%s",
+  "message.aerolith.gas_covered": "СОПЛО ЗАКРЫТО: заперто %s кПа (двигатель лопается выше 400 кПа)",
+  "message.aerolith.gas_walls": "   стенки: %s граней, %s кН, %s кВт | решатель %s итераций, невязка %s",
+  "message.aerolith.gas_legend": "Красный — избыточное давление · Синий — разрежение · Жёлтый — жар · Зелёный/красный крест — сопло открыто/закрыто",
+  "message.aerolith.gas_status_0": "полный расчёт",
+  "message.aerolith.gas_status_1": "чанки не загружены",
+  "message.aerolith.gas_status_2": "ждёт / лимит"
 }

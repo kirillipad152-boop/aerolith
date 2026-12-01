@@ -11,6 +11,8 @@ import dev.aerolith.api.CraftHandle;
 import dev.aerolith.api.CraftHit;
 import dev.aerolith.api.ExhaustJet;
 import dev.aerolith.api.ExhaustSample;
+import dev.aerolith.api.GasSample;
+import dev.aerolith.api.GasStats;
 import dev.aerolith.api.FlightEnvironment;
 import dev.aerolith.api.SurfacePreset;
 import net.minecraft.core.BlockPos;
@@ -116,6 +118,23 @@ public final class InternalApi {
 
     public static ExhaustSample sampleExhaust(ServerLevel level, @Nullable CraftHandle source, ExhaustJet jet) {
         return ExhaustFlow.sample(level, source == null ? null : source.entity(), jet);
+    }
+
+    public static GasSample simulateGas(ServerLevel level, @Nullable CraftHandle source, Object key, ExhaustJet jet) {
+        return GasWorld.of(level).simulate(source == null ? null : source.entity(), key, jet);
+    }
+
+    public static void forgetGas(ServerLevel level, Object key) {
+        GasWorld.of(level).forget(key);
+    }
+
+    public static void setGasBudgetMillis(double milliseconds) {
+        GasWorld.budgetMillis = Math.max(0, milliseconds);
+    }
+
+    public static GasStats gasStats(ServerLevel level) {
+        var s = GasWorld.of(level).stats();
+        return new GasStats(s.nozzles(), s.groups(), s.workerMillisLastTick(), s.mainMillisLastTick(), s.budgetMillis(), s.skippedLastTick());
     }
 
     public static boolean showExhaustOverlay(ServerPlayer observer, ExhaustSample sample) {

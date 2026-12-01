@@ -149,6 +149,36 @@ public final class AerolithApi {
                 Objects.requireNonNull(source, "source"), Objects.requireNonNull(jet, "jet"));
     }
 
+    /**
+     * Advances the gas simulation around a nozzle by one tick and returns what it found. Call once per game tick, on the
+     * server thread, for every nozzle that is firing, with the same {@code key} each time (any object that identifies the
+     * nozzle; the state is kept while it keeps calling and dropped after five seconds of silence). The jet is given as
+     * for {@link #sampleExhaust}; for a nozzle on a craft, pass the craft as {@code source}.
+     *
+     * <p>The simulation runs in a box of 32 metres around the outlet that follows the nozzle as it moves, sees terrain and
+     * the blocks of every craft in the box as walls, and is limited to a time budget per level and tick
+     * ({@link #setGasBudgetMillis}); past the budget the result has status {@link GasSample.Status#BUDGET_EXHAUSTED}.
+     */
+    public static GasSample simulateGas(ServerLevel level, @Nullable CraftHandle source, Object key, ExhaustJet jet) {
+        return InternalApi.simulateGas(Objects.requireNonNull(level, "level"), source, Objects.requireNonNull(key, "key"),
+                Objects.requireNonNull(jet, "jet"));
+    }
+
+    /** Stops simulating the gas for a nozzle and frees its memory, for instance when its engine is removed. */
+    public static void forgetGas(ServerLevel level, Object key) {
+        InternalApi.forgetGas(Objects.requireNonNull(level, "level"), Objects.requireNonNull(key, "key"));
+    }
+
+    /** Sets how many milliseconds of gas simulation one level may spend in a tick; default 8. Zero turns it off. */
+    public static void setGasBudgetMillis(double milliseconds) {
+        InternalApi.setGasBudgetMillis(milliseconds);
+    }
+
+    /** What the gas simulation of a level is costing: the number of nozzles, last tick's time and the limit. */
+    public static GasStats gasStats(ServerLevel level) {
+        return InternalApi.gasStats(Objects.requireNonNull(level, "level"));
+    }
+
     /** Samples a fixed world-space nozzle using the same rules as {@link #sampleExhaust(ServerLevel, CraftHandle, ExhaustJet)}. */
     public static ExhaustSample sampleWorldExhaust(ServerLevel level, ExhaustJet jet) {
         return InternalApi.sampleExhaust(Objects.requireNonNull(level, "level"), null, Objects.requireNonNull(jet, "jet"));

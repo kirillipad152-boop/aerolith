@@ -43,6 +43,7 @@ public final class Aerolith {
         AerolithParts.register(modBus);
         GameTests.register(modBus);
         container.registerConfig(ModConfig.Type.SYNCED, FrictionConfig.SPEC, "aerolith-server.toml");
+        GasWarmup.start();
         modBus.addListener(Aerolith::creativeTab);
         modBus.addListener(AerolithParts::creativeTab);
         modBus.addListener(Network::register);

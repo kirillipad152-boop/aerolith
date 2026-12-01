@@ -26,5 +26,6 @@ public final class AerolithClient {
     public static void registerPayloadHandlers(RegisterClientPayloadHandlersEvent event) {
         event.register(AirflowTelemetry.Sample.TYPE, (sample, context) -> AirflowOverlay.receive(sample));
         event.register(ExhaustTelemetry.Frame.TYPE, (frame, context) -> ExhaustOverlay.receive(frame));
+        event.register(GasTelemetry.Frame.TYPE, (frame, context) -> GasOverlay.receive(frame));
     }
 }

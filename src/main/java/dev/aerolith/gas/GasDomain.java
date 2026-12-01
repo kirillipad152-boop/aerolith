@@ -1,0 +1,230 @@
+package dev.aerolith.gas;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * The gas around one nozzle: a {@link GasGrid} placed in the world, kept centred on the jet as it moves, with the
+ * solid cells of terrain and craft filled in by the caller and gas injected through the nozzle's cross-section. It does
+ * not know about Minecraft; the world is whole-metre cells, cell {@code (x, y, z)} covering world
+ * {@code [ox + x, ox + x + 1) × ...}, which is also how blocks sit.
+ */
+public final class GasDomain {
+    public static final int DEFAULT_SIZE = 24;
+    private static final int MARGIN = 4;
+
+    /** Extent in cells along x, y and z. */
+    public final int nx, ny, nz;
+    public final GasGrid grid;
+    private int ox, oy, oz;
+    private boolean placed;
+
+    /** Cells held by terrain, which changes rarely, and by crafts, which move. Both are 1 for solid. */
+    public final byte[] terrain, craft;
+    private final byte[] merged;
+    /** Per solid cell: which body owns it (0 terrain, 1.. a craft the caller numbered) and which block of it. */
+    public final short[] owner;
+    public final long[] block;
+
+    private int stepsSinceTerrain = Integer.MAX_VALUE;
+    private double smoothedMillis;
+    private long lastTick = Long.MIN_VALUE;
+    private double trappedMass;
+
+    public GasDomain(int size) {
+        this(size, size, size);
+    }
+
+    public GasDomain(int nx, int ny, int nz) {
+        if (nx < 8 || ny < 8 || nz < 8) throw new IllegalArgumentException("A gas domain needs at least 8 cells each way");
+        this.nx = nx;
+        this.ny = ny;
+        this.nz = nz;
+        this.grid = new GasGrid(nx, ny, nz, 1f);
+        int cells = nx * ny * nz;
+        terrain = new byte[cells];
+        craft = new byte[cells];
+        merged = new byte[cells];
+        owner = new short[cells];
+        block = new long[cells];
+    }
+
+    public int originX() { return ox; }
+    public int originY() { return oy; }
+    public int originZ() { return oz; }
+
+    public int cell(int x, int y, int z) { return (z * ny + y) * nx + x; }
+
+    public int cells() { return nx * ny * nz; }
+
+    /** World cell to grid cell; returns false when it is outside. */
+    public boolean contains(int wx, int wy, int wz) {
+        int x = wx - ox, y = wy - oy, z = wz - oz;
+        return placed && x >= 0 && y >= 0 && z >= 0 && x < nx && y < ny && z < nz;
+    }
+
+    /**
+     * Places or moves the window so the plume has room ahead of the nozzle: the outlet sits a quarter of the way in
+     * along the jet's dominant axis and in the middle across it. The window only moves once the outlet comes within
+     * a few cells of an edge, so a craft that creeps does not shift it every tick.
+     *
+     * @return true if the window moved, so the terrain mask must be sampled again
+     */
+    public boolean follow(double outletX, double outletY, double outletZ, double axisX, double axisY, double axisZ) {
+        int wantX = (int) Math.floor(outletX - nx / 2.0 + axisX * nx * 0.25);
+        int wantY = (int) Math.floor(outletY - ny / 2.0 + axisY * ny * 0.25);
+        int wantZ = (int) Math.floor(outletZ - nz / 2.0 + axisZ * nz * 0.25);
+        if (!placed) {
+            ox = wantX; oy = wantY; oz = wantZ;
+            placed = true;
+            stepsSinceTerrain = Integer.MAX_VALUE;
+            return true;
+        }
+        int ix = (int) Math.floor(outletX) - ox, iy = (int) Math.floor(outletY) - oy, iz = (int) Math.floor(outletZ) - oz;
+        boolean near = ix < MARGIN || iy < MARGIN || iz < MARGIN || ix >= nx - MARGIN || iy >= ny - MARGIN || iz >= nz - MARGIN;
+        if (!near) return false;
+        int dx = wantX - ox, dy = wantY - oy, dz = wantZ - oz;
+        if (Math.abs(dx) >= nx || Math.abs(dy) >= ny || Math.abs(dz) >= nz) {
+            // Teleported: nothing carries over.
+            grid.shift(nx, ny, nz);
+        } else {
+            grid.shift(dx, dy, dz);
+        }
+        ox = wantX; oy = wantY; oz = wantZ;
+        stepsSinceTerrain = Integer.MAX_VALUE;
+        return true;
+    }
+
+    /** True when the terrain mask should be sampled again: after a move, and every {@code every} steps otherwise. */
+    public boolean terrainDue(int every) {
+        return stepsSinceTerrain >= every;
+    }
+
+    public void terrainSampled() { stepsSinceTerrain = 0; }
+
+    public void clearCraft() {
+        java.util.Arrays.fill(craft, (byte) 0);
+    }
+
+    /** Merges terrain and craft cells into the grid; walls are rebuilt only if something changed. */
+    public boolean commitSolids() {
+        return commitSolids(-1);
+    }
+
+    /**
+     * As {@link #commitSolids()}, but the cell {@code fluidCell} (an index from {@link #cell}) stays open whatever the
+     * masks say: the nozzle's mouth. Blocks are whole metres, so a rotated craft's own nozzle block can land in the cell
+     * its outlet is in; that must not count as a wall.
+     */
+    public boolean commitSolids(int fluidCell) {
+        return commitSolids(fluidCell < 0 ? new int[0] : new int[]{fluidCell});
+    }
+
+    /** As {@link #commitSolids(int)} with several nozzles' mouths held open. */
+    public boolean commitSolids(int[] fluidCells) {
+        for (int i = 0; i < merged.length; i++) merged[i] = (byte) (terrain[i] | craft[i]);
+        for (int cell : fluidCells) if (cell >= 0 && cell < merged.length) merged[cell] = 0;
+        return grid.setSolids(merged);
+    }
+
+    /**
+     * Gas that has nowhere at all to go because the nozzle's mouth is covered: it is kept, one cubic metre's worth, and
+     * the pressure it makes is what a sealed chamber of that size would have. It fades when the mouth opens.
+     */
+    public void trap(double massFlow, double seconds) {
+        trappedMass += massFlow * seconds;
+    }
+
+    public void releaseTrapped(double seconds) {
+        trappedMass = trappedMass <= 1e-6 ? 0 : trappedMass * Math.exp(-seconds / 0.25);
+    }
+
+    public double trappedGaugePascals() {
+        return trappedMass * grid.soundSpeed() * grid.soundSpeed();
+    }
+
+    /**
+     * Injects {@code massFlow} kg/s through a nozzle of the given radius, leaving along {@code axis} at {@code speed}
+     * m/s and {@code temperatureExcess} kelvin above ambient. A jet is continuous, so the gas is laid along the path it
+     * covers in one step (at most as far as the grid lets gas travel, a few cells) and stops at the first wall; dropping
+     * a whole step's gas into one cell would make the plume a string of puffs. The flow is shared between the cells
+     * of the nozzle's disc, which is one cell for an ordinary rocket nozzle, and between the cells along the path.
+     */
+    public int inject(double x, double y, double z, double axisX, double axisY, double axisZ, double radius,
+                      double massFlow, double speed, double temperatureExcess, double seconds) {
+        int path = (int) Math.clamp(Math.ceil(Math.min(speed, grid.maxSpeed()) * seconds), 1, 4);
+        List<int[]> disc = discCells(x, y, z, axisX, axisY, axisZ, radius);
+        List<int[]> cells = new ArrayList<>(disc.size() * path);
+        for (int[] c : disc) {
+            for (int k = 0; k < path; k++) {
+                int px = (int) Math.floor(x + axisX * k) - ox + (c[0] - ((int) Math.floor(x) - ox));
+                int py = (int) Math.floor(y + axisY * k) - oy + (c[1] - ((int) Math.floor(y) - oy));
+                int pz = (int) Math.floor(z + axisZ * k) - oz + (c[2] - ((int) Math.floor(z) - oz));
+                if (px < 0 || py < 0 || pz < 0 || px >= nx || py >= ny || pz >= nz) break;
+                if (grid.isSolid(px, py, pz)) break;
+                if (k > 0 && cells.stream().anyMatch(o -> o[0] == px && o[1] == py && o[2] == pz)) continue;
+                cells.add(new int[]{px, py, pz});
+            }
+        }
+        if (cells.isEmpty()) return 0;
+        double each = massFlow / cells.size();
+        for (int[] c : cells) {
+            grid.inject(c[0], c[1], c[2], each, axisX * speed, axisY * speed, axisZ * speed, temperatureExcess, 1, seconds);
+        }
+        return cells.size();
+    }
+
+    private List<int[]> discCells(double x, double y, double z, double ax, double ay, double az, double radius) {
+        List<int[]> cells = new ArrayList<>();
+        int cx = (int) Math.floor(x) - ox, cy = (int) Math.floor(y) - oy, cz = (int) Math.floor(z) - oz;
+        cells.add(new int[]{cx, cy, cz});
+        if (radius < 0.9) return cells;
+        int n = (int) Math.min(3, Math.ceil(radius));
+        for (int dx = -n; dx <= n; dx++) for (int dy = -n; dy <= n; dy++) for (int dz = -n; dz <= n; dz++) {
+            if (dx == 0 && dy == 0 && dz == 0) continue;
+            double along = dx * ax + dy * ay + dz * az;
+            double across2 = dx * dx + dy * dy + dz * dz - along * along;
+            if (Math.abs(along) < 0.6 && across2 <= radius * radius + 0.25) cells.add(new int[]{cx + dx, cy + dy, cz + dz});
+        }
+        return cells;
+    }
+
+    /** Gauge pressure in the cell holding the world point, Pa; 0 outside the window. */
+    public float gaugeAt(double wx, double wy, double wz) {
+        int x = (int) Math.floor(wx) - ox, y = (int) Math.floor(wy) - oy, z = (int) Math.floor(wz) - oz;
+        if (!placed || x < 0 || y < 0 || z < 0 || x >= nx || y >= ny || z >= nz) return 0;
+        return grid.gaugePressure(x, y, z);
+    }
+
+    public void step(float dt) {
+        long t = cpuNanos();
+        grid.step(dt);
+        double ms = (cpuNanos() - t) / 1e6;
+        smoothedMillis = smoothedMillis == 0 ? ms : smoothedMillis * 0.8 + ms * 0.2;
+        stepsSinceTerrain = stepsSinceTerrain == Integer.MAX_VALUE ? stepsSinceTerrain : stepsSinceTerrain + 1;
+    }
+
+    private static final java.lang.management.ThreadMXBean THREADS = java.lang.management.ManagementFactory.getThreadMXBean();
+    private static final boolean CPU_TIME = THREADS.isCurrentThreadCpuTimeSupported();
+
+    /**
+     * CPU time of this thread, in nanoseconds, or the wall clock where that is not available. CPU time is what a step
+     * costs the machine; wall time also counts the waiting when other threads (the game's) take the cores.
+     */
+    public static long cpuNanos() {
+        return CPU_TIME ? THREADS.getCurrentThreadCpuTime() : System.nanoTime();
+    }
+
+    /** What a step has been costing lately, milliseconds; the server uses it to decide whether there is room for it. */
+    public double expectedMillis() { return smoothedMillis; }
+
+    /**
+     * Called when a step is skipped for lack of time: the estimate fades so a domain that was once expensive (a cold
+     * start, a sudden crowd of walls) is tried again in a few ticks instead of never. An expensive domain thereby runs
+     * on every few-th tick, which averages out to the budget.
+     */
+    public void skipped() { smoothedMillis *= 0.85; }
+
+    public long lastTick() { return lastTick; }
+    public void markTick(long tick) { lastTick = tick; }
+}

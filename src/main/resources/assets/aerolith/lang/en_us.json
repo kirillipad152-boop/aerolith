@@ -73,5 +73,16 @@
   "message.aerolith.exhaust_legend": "Purple: deflected gas · Brighter markers: more heating",
   "message.aerolith.exhaust_complete": "complete",
   "message.aerolith.exhaust_terrain_incomplete": "unloaded terrain",
-  "message.aerolith.exhaust_budget_exhausted": "budget exhausted"
+  "message.aerolith.exhaust_budget_exhausted": "budget exhausted",
+  "message.aerolith.gas_on": "Gas overlay on: crosses are cells with pressure (red), vacuum (blue) or heat (yellow); the box is the simulated volume.",
+  "message.aerolith.gas_off": "Gas overlay off.",
+  "message.aerolith.gas_hud": "Gas: %s nozzles in %s boxes | workers %s ms | server thread %s ms | budget %s ms | refused %s",
+  "message.aerolith.gas_none": "No gas simulation within 96 blocks (a running engine starts one).",
+  "message.aerolith.gas_nozzle": "#%s (%s nozzles) %s | at nozzle %s kPa | peak %s kPa | cells %s | step %s ms | box %s×%s×%s",
+  "message.aerolith.gas_covered": "NOZZLE COVERED: trapped %s kPa (an engine bursts past 400 kPa)",
+  "message.aerolith.gas_walls": "   walls: %s faces, %s kN, %s kW | solver %s iterations, residual %s",
+  "message.aerolith.gas_legend": "Red: overpressure · Blue: vacuum · Yellow: heat · Green/red cross: open/covered nozzle",
+  "message.aerolith.gas_status_0": "complete",
+  "message.aerolith.gas_status_1": "unloaded terrain",
+  "message.aerolith.gas_status_2": "waiting / over budget"
 }

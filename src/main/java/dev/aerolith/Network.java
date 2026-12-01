@@ -15,5 +15,6 @@ public final class Network {
         PlotSync.register(registrar);
         AirflowTelemetry.register(registrar.versioned("2").optional());
         ExhaustTelemetry.register(registrar.versioned("3").optional());
+        GasTelemetry.register(registrar.versioned("4").optional());
     }
 }

@@ -314,9 +314,9 @@ final class ExhaustFlow {
         return true;
     }
 
-    private record Contact(CraftEntity craft, BlockPos block, BlockState state, Vec3 point, Vec3 normal) {}
+    record Contact(CraftEntity craft, BlockPos block, BlockState state, Vec3 point, Vec3 normal) {}
 
-    private static Contact firstContact(LoadedTerrain terrain, List<CraftEntity> nearby, Vec3 from, Vec3 end) {
+    static Contact firstContact(LoadedTerrain terrain, List<CraftEntity> nearby, Vec3 from, Vec3 end) {
         Contact closest = null;
         double distance = from.distanceTo(end);
         for (CraftEntity craft : nearby) {
@@ -346,11 +346,11 @@ final class ExhaustFlow {
     }
 
     /** A block shape may inspect neighbours; it must not receive the chunk-loading ServerLevel itself. */
-    private static final class LoadedTerrain implements BlockGetter {
+    static final class LoadedTerrain implements BlockGetter {
         private final ServerLevel level;
         private int lastX = Integer.MIN_VALUE, lastZ;
         private LevelChunk lastChunk;
-        private boolean incomplete;
+        boolean incomplete;
 
         LoadedTerrain(ServerLevel level) { this.level = level; }
 
