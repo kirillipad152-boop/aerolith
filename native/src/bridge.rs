@@ -54,7 +54,7 @@ impl From<JniError> for Fault {
     }
 }
 
-struct JavaException;
+pub(super) struct JavaException;
 
 impl<T: Default> ErrorPolicy<T, Fault> for JavaException {
     type Captures<'local: 'native, 'native> = ();
@@ -91,7 +91,7 @@ impl<T: Default> ErrorPolicy<T, Fault> for JavaException {
     }
 }
 
-fn read_array<T: TypeArray + Default>(
+pub(super) fn read_array<T: TypeArray + Default>(
     env: &Env,
     array: &JPrimitiveArray<T>,
     max: usize,

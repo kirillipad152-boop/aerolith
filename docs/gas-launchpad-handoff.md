@@ -5,6 +5,33 @@ and say plainly what was checked in a live game and what only in unit tests. Do 
 the owner says so ("залей"); that permission does not carry over to the next change. Do not overwrite the owner's
 config or worlds.
 
+## STATE OF THE RUST PORT (read this before the sections below, which describe the Java solver of 0.4.20)
+
+The solver now lives in Rust (`native/src/gas.rs`, `gas_bridge.rs`; Java `GasGrid` is a thin JNI wrapper over `gas/NativeGas`,
+there is **no Java fallback any more**). `GasLayout` plans the volume as several boxes (a shaft under the nozzle plus arm
+boxes for a trench, or one wide slab for a flat pad; `probeArm` steps along each channel and stops at the first solid wall)
+and the native side steps only the active region. Uncommitted work, last checked 2 Dec 2026:
+
+* Builds and runs. **The system `rustc` is broken** (`rustc -vV` fails). A working 1.95.0 toolchain is in
+  `~/.cache/aerolith-rustup`; use `export PATH=$HOME/.cache/aerolith-rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/bin:$PATH RUSTUP_HOME=$HOME/.cache/aerolith-rustup`
+  and then Gradle's `cargoBuild` works (no `-x cargoBuild` needed).
+* Passing: `GasDomainTest` 11, `GasGridTest` 12, `GasGroupingTest` 7, `nativeSmoke` (Linux). There are no Rust unit tests for the gas;
+  its coverage is the Java tests through JNI.
+* Speed (same machine, same session, `GasBenchmark`, ms per step; Java 9f1f827 -> Rust): 24^3 7.3 -> 7.8 (none), 32^3 19.8 -> 18.7,
+  48^3 87 -> 55, 64^3 267 -> 107 (2.5x), pad 40x16x40 12.8 -> 8.6, vacuum 32^3 26.6 -> 12.9. The pressure solve takes 5 to 7 iterations
+  instead of 26 to 39, yet small boxes are no faster: the time is in the other phases. Live (harness, nine engines over a pad): step 1.7 to
+  7 ms, against 14 to 30 ms with the Java solver.
+* Live checks done with the Rust build: nine engines over a pad (one group, no failures); a nozzle against terrain bursts in about 2 s.
+  **Still not recognised: a nozzle covered by a block of its own craft (`JUNO_PLUG=1`) builds no pressure and does not burst.**
+* **Release blocker: the Windows DLL is stale.** `build/cargo/x86_64-pc-windows-gnu/release/aerolith_physics.dll` is from before the gas
+  code (and zig is not installed), so a jar built with `-PwindowsNatives` would ship a DLL without the gas entry points and fail on Windows
+  at the first gas call. Rebuild it with `tools/build_windows_native.sh` (needs `pip install ziglang==0.17.1`) and run `NativeSmoke` under a
+  Windows JVM before publishing. Published 0.4.20 is the Java version and is fine.
+* Rust `cargo test --release`: two physics tests (`many_stacks_carry_their_load_and_settle_reproducibly`,
+  `layers_of_heavy_crafts_dropped_on_a_light_one_settle`) fail intermittently on this machine **also on the clean commit 9f1f827** (1 clean
+  run in 6 there, 1 in 6 with the port). Not caused by the gas; they seem load-dependent.
+* Not run: Minecraft GameTests, a trench scenario in the harness (the harness has no trench), the overlay for multi-box plans.
+
 ## What exists (Aerolith 0.4.20, Juno 0.1.9-dev.13)
 
 Package `dev.aerolith.gas` (no Minecraft imports) and the glue in `dev.aerolith`:

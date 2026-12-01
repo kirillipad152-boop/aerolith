@@ -26,7 +26,7 @@ import net.neoforged.neoforge.network.registration.PayloadRegistrar;
  */
 @EventBusSubscriber(modid = Aerolith.ID)
 final class GasTelemetry {
-    static final int MAX_CELLS = 700;
+    static final int MAX_CELLS = 1200;
     static final int MAX_DOMAINS = 6;
     /** Outlets drawn per box. */
     static final int MAX_OUTLETS = 16;
@@ -76,7 +76,7 @@ final class GasTelemetry {
     record View(int status, int nozzles, int ox, int oy, int oz, int nx, int ny, int nz,
             float[] outlets, boolean[] covered, float outletGauge, float peakGauge, float trappedGauge, int activeCells, float millis,
             int iterations, float residual, float wallForceNewtons, float wallHeatWatts, int wallCount,
-            int[] cells, float[] gauge, float[] heat) {
+            int[] cells, float[] gauge, float[] heat, int[] boxes) {
         void write(ByteBuf b) {
             b.writeByte(status).writeShort(nozzles);
             b.writeInt(ox).writeInt(oy).writeInt(oz).writeByte(nx).writeByte(ny).writeByte(nz);
@@ -86,6 +86,9 @@ final class GasTelemetry {
             b.writeShort(iterations).writeFloat(residual).writeFloat(wallForceNewtons).writeFloat(wallHeatWatts).writeShort(wallCount);
             b.writeShort(cells.length);
             for (int i = 0; i < cells.length; i++) b.writeInt(cells[i]).writeFloat(gauge[i]).writeFloat(heat[i]);
+            int boxCount = Math.min(boxes.length / 6, 16);
+            b.writeByte(boxCount);
+            for (int i = 0; i < boxCount * 6; i++) b.writeShort(boxes[i]);
         }
 
         static View read(ByteBuf b) {
@@ -114,8 +117,11 @@ final class GasTelemetry {
                 gauge[i] = b.readFloat();
                 heat[i] = b.readFloat();
             }
+            int boxCount = Math.min(b.readUnsignedByte(), 16);
+            int[] boxes = new int[boxCount * 6];
+            for (int i = 0; i < boxes.length; i++) boxes[i] = b.readShort();
             return new View(status, nozzles, ox, oy, oz, nx, ny, nz, outlets, covered, outlet, peak, trapped, active, millis, iterations,
-                    residual, force, watts, walls, cells, gauge, heat);
+                    residual, force, watts, walls, cells, gauge, heat, boxes);
         }
     }
 

@@ -98,7 +98,17 @@ final class GasOverlay {
             var position = new Vector3f();
             var normal = new Vector3f();
             for (var view : sample.views()) {
-                box(out, pose, position, normal, camera, view.ox(), view.oy(), view.oz(), view.nx(), view.ny(), view.nz(), argb(70, 200, 200, 210), 1f);
+                int[] boxes = view.boxes();
+                if (boxes.length >= 6) {
+                    for (int b = 0; b + 5 < boxes.length; b += 6) {
+                        box(out, pose, position, normal, camera,
+                                view.ox() + boxes[b], view.oy() + boxes[b + 1], view.oz() + boxes[b + 2],
+                                boxes[b + 3] - boxes[b], boxes[b + 4] - boxes[b + 1], boxes[b + 5] - boxes[b + 2],
+                                argb(70, 200, 200, 210), 1f);
+                    }
+                } else {
+                    box(out, pose, position, normal, camera, view.ox(), view.oy(), view.oz(), view.nx(), view.ny(), view.nz(), argb(70, 200, 200, 210), 1f);
+                }
                 for (int k = 0; k < view.covered().length; k++) {
                     double ox = view.outlets()[k * 3] - camera.x, oy = view.outlets()[k * 3 + 1] - camera.y, oz = view.outlets()[k * 3 + 2] - camera.z;
                     int mark = view.covered()[k] ? argb(255, 255, 40, 40) : argb(230, 60, 255, 90);

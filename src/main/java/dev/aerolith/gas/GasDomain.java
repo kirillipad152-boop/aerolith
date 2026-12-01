@@ -1,6 +1,7 @@
 package dev.aerolith.gas;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -12,6 +13,7 @@ import java.util.List;
 public final class GasDomain {
     public static final int DEFAULT_SIZE = 24;
     private static final int MARGIN = 4;
+    private static final int[] NO_OPEN_CELLS = new int[0];
 
     /** Extent in cells along x, y and z. */
     public final int nx, ny, nz;
@@ -21,10 +23,19 @@ public final class GasDomain {
 
     /** Cells held by terrain, which changes rarely, and by crafts, which move. Both are 1 for solid. */
     public final byte[] terrain, craft;
-    private final byte[] merged;
+    /** Active sub-volume mask: 1 inside the union of sub-boxes, 0 outside (open exit / skipped). */
+    public final byte[] region;
     /** Per solid cell: which body owns it (0 terrain, 1.. a craft the caller numbered) and which block of it. */
     public final short[] owner;
     public final long[] block;
+
+    private List<GasLayout.Box> boxes;
+    private boolean customRegion;
+    private boolean regionDirty;
+
+    private final int[] singleOpenCell = new int[1];
+    private int[] injectXyz = new int[192];
+    private int[] discXyz = new int[128];
 
     private int stepsSinceTerrain = Integer.MAX_VALUE;
     private double smoothedMillis;
@@ -44,7 +55,9 @@ public final class GasDomain {
         int cells = nx * ny * nz;
         terrain = new byte[cells];
         craft = new byte[cells];
-        merged = new byte[cells];
+        region = new byte[cells];
+        Arrays.fill(region, (byte) 1);
+        boxes = List.of(new GasLayout.Box(0, 0, 0, nx, ny, nz));
         owner = new short[cells];
         block = new long[cells];
     }
@@ -52,6 +65,7 @@ public final class GasDomain {
     public int originX() { return ox; }
     public int originY() { return oy; }
     public int originZ() { return oz; }
+    public boolean isPlaced() { return placed; }
 
     public int cell(int x, int y, int z) { return (z * ny + y) * nx + x; }
 
@@ -61,6 +75,99 @@ public final class GasDomain {
     public boolean contains(int wx, int wy, int wz) {
         int x = wx - ox, y = wy - oy, z = wz - oz;
         return placed && x >= 0 && y >= 0 && z >= 0 && x < nx && y < ny && z < nz;
+    }
+
+    /**
+     * Moves or places the domain at exact world origin {@code (wantX, wantY, wantZ)}, shifting gas with it.
+     *
+     * @return true if the origin changed, so terrain must be sampled again
+     */
+    public boolean place(int wantX, int wantY, int wantZ) {
+        if (!placed) {
+            ox = wantX; oy = wantY; oz = wantZ;
+            placed = true;
+            stepsSinceTerrain = Integer.MAX_VALUE;
+            regionDirty |= customRegion;
+            return true;
+        }
+        if (ox == wantX && oy == wantY && oz == wantZ) return false;
+        int dx = wantX - ox, dy = wantY - oy, dz = wantZ - oz;
+        if (Math.abs(dx) >= nx || Math.abs(dy) >= ny || Math.abs(dz) >= nz) {
+            grid.shift(nx, ny, nz);
+        } else {
+            grid.shift(dx, dy, dz);
+        }
+        ox = wantX; oy = wantY; oz = wantZ;
+        stepsSinceTerrain = Integer.MAX_VALUE;
+        regionDirty |= customRegion;
+        return true;
+    }
+
+    /**
+     * Sets the active combined boxes (in world coordinates) inside the domain bounds. Any cell outside the union
+     * of boxes acts as an open-pressure exit and is skipped during simulation and terrain scanning.
+     */
+    public void setWorldBoxes(List<GasLayout.Box> worldBoxes) {
+        if (worldBoxes == null || worldBoxes.isEmpty()) {
+            List<GasLayout.Box> full = List.of(new GasLayout.Box(0, 0, 0, nx, ny, nz));
+            if (full.equals(this.boxes)) return;
+            this.boxes = full;
+            this.customRegion = false;
+            Arrays.fill(region, (byte) 1);
+            regionDirty = true;
+            return;
+        }
+        var local = new ArrayList<GasLayout.Box>(worldBoxes.size());
+        for (var b : worldBoxes) {
+            int x0 = Math.clamp(b.minX() - ox, 0, nx);
+            int y0 = Math.clamp(b.minY() - oy, 0, ny);
+            int z0 = Math.clamp(b.minZ() - oz, 0, nz);
+            int x1 = Math.clamp(b.maxX() - ox, 0, nx);
+            int y1 = Math.clamp(b.maxY() - oy, 0, ny);
+            int z1 = Math.clamp(b.maxZ() - oz, 0, nz);
+            if (x1 > x0 && y1 > y0 && z1 > z0) {
+                local.add(new GasLayout.Box(x0, y0, z0, x1, y1, z1));
+            }
+        }
+        if (local.isEmpty()) {
+            local.add(new GasLayout.Box(0, 0, 0, nx, ny, nz));
+        }
+        if (local.equals(this.boxes)) return;
+        this.boxes = List.copyOf(local);
+        Arrays.fill(region, (byte) 0);
+        boolean all = false;
+        for (var b : local) {
+            if (b.minX() == 0 && b.minY() == 0 && b.minZ() == 0 && b.maxX() == nx && b.maxY() == ny && b.maxZ() == nz) {
+                Arrays.fill(region, (byte) 1);
+                all = true;
+                break;
+            }
+            for (int z = b.minZ(); z < b.maxZ(); z++) {
+                for (int y = b.minY(); y < b.maxY(); y++) {
+                    int row = (z * ny + y) * nx;
+                    Arrays.fill(region, row + b.minX(), row + b.maxX(), (byte) 1);
+                }
+            }
+        }
+        this.customRegion = !all;
+        this.regionDirty = true;
+    }
+
+    public List<GasLayout.Box> localBoxes() { return boxes; }
+
+    public int[] packedLocalBoxes() {
+        int[] packed = new int[boxes.size() * 6];
+        for (int i = 0; i < boxes.size(); i++) {
+            var b = boxes.get(i);
+            int base = i * 6;
+            packed[base] = b.minX();
+            packed[base + 1] = b.minY();
+            packed[base + 2] = b.minZ();
+            packed[base + 3] = b.maxX();
+            packed[base + 4] = b.maxY();
+            packed[base + 5] = b.maxZ();
+        }
+        return packed;
     }
 
     /**
@@ -92,6 +199,7 @@ public final class GasDomain {
         }
         ox = wantX; oy = wantY; oz = wantZ;
         stepsSinceTerrain = Integer.MAX_VALUE;
+        regionDirty |= customRegion;
         return true;
     }
 
@@ -117,14 +225,22 @@ public final class GasDomain {
      * its outlet is in; that must not count as a wall.
      */
     public boolean commitSolids(int fluidCell) {
-        return commitSolids(fluidCell < 0 ? new int[0] : new int[]{fluidCell});
+        boolean regionChanged = flushRegion();
+        if (fluidCell < 0) return grid.setSolidsMerged(terrain, craft, NO_OPEN_CELLS) | regionChanged;
+        singleOpenCell[0] = fluidCell;
+        return grid.setSolidsMerged(terrain, craft, singleOpenCell) | regionChanged;
     }
 
     /** As {@link #commitSolids(int)} with several nozzles' mouths held open. */
     public boolean commitSolids(int[] fluidCells) {
-        for (int i = 0; i < merged.length; i++) merged[i] = (byte) (terrain[i] | craft[i]);
-        for (int cell : fluidCells) if (cell >= 0 && cell < merged.length) merged[cell] = 0;
-        return grid.setSolids(merged);
+        boolean regionChanged = flushRegion();
+        return grid.setSolidsMerged(terrain, craft, fluidCells) | regionChanged;
+    }
+
+    private boolean flushRegion() {
+        if (!regionDirty) return false;
+        regionDirty = false;
+        return grid.setRegion(region);
     }
 
     /**
@@ -152,41 +268,69 @@ public final class GasDomain {
      */
     public int inject(double x, double y, double z, double axisX, double axisY, double axisZ, double radius,
                       double massFlow, double speed, double temperatureExcess, double seconds) {
-        int path = (int) Math.clamp(Math.ceil(Math.min(speed, grid.maxSpeed()) * seconds), 1, 4);
-        List<int[]> disc = discCells(x, y, z, axisX, axisY, axisZ, radius);
-        List<int[]> cells = new ArrayList<>(disc.size() * path);
-        for (int[] c : disc) {
+        int path = (int) Math.clamp(Math.ceil(Math.min(speed, grid.maxSpeed()) * seconds), 1, 6);
+        int discCount = discCells(x, y, z, axisX, axisY, axisZ, radius);
+        int baseX = (int) Math.floor(x) - ox;
+        int baseY = (int) Math.floor(y) - oy;
+        int baseZ = (int) Math.floor(z) - oz;
+        int needed = discCount * path * 3;
+        if (injectXyz.length < needed) injectXyz = new int[needed];
+        int count = 0;
+        for (int d = 0; d < discCount; d++) {
+            int dx = discXyz[d * 3] - baseX;
+            int dy = discXyz[d * 3 + 1] - baseY;
+            int dz = discXyz[d * 3 + 2] - baseZ;
             for (int k = 0; k < path; k++) {
-                int px = (int) Math.floor(x + axisX * k) - ox + (c[0] - ((int) Math.floor(x) - ox));
-                int py = (int) Math.floor(y + axisY * k) - oy + (c[1] - ((int) Math.floor(y) - oy));
-                int pz = (int) Math.floor(z + axisZ * k) - oz + (c[2] - ((int) Math.floor(z) - oz));
+                int px = (int) Math.floor(x + axisX * k) - ox + dx;
+                int py = (int) Math.floor(y + axisY * k) - oy + dy;
+                int pz = (int) Math.floor(z + axisZ * k) - oz + dz;
                 if (px < 0 || py < 0 || pz < 0 || px >= nx || py >= ny || pz >= nz) break;
                 if (grid.isSolid(px, py, pz)) break;
-                if (k > 0 && cells.stream().anyMatch(o -> o[0] == px && o[1] == py && o[2] == pz)) continue;
-                cells.add(new int[]{px, py, pz});
+                if (k > 0) {
+                    boolean dup = false;
+                    for (int i = 0; i < count; i++) {
+                        if (injectXyz[i * 3] == px && injectXyz[i * 3 + 1] == py && injectXyz[i * 3 + 2] == pz) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) continue;
+                }
+                injectXyz[count * 3] = px;
+                injectXyz[count * 3 + 1] = py;
+                injectXyz[count * 3 + 2] = pz;
+                count++;
             }
         }
-        if (cells.isEmpty()) return 0;
-        double each = massFlow / cells.size();
-        for (int[] c : cells) {
-            grid.inject(c[0], c[1], c[2], each, axisX * speed, axisY * speed, axisZ * speed, temperatureExcess, 1, seconds);
-        }
-        return cells.size();
+        if (count == 0) return 0;
+        double each = massFlow / count;
+        grid.injectBatch(injectXyz, count, each, axisX * speed, axisY * speed, axisZ * speed, temperatureExcess, 1, seconds);
+        return count;
     }
 
-    private List<int[]> discCells(double x, double y, double z, double ax, double ay, double az, double radius) {
-        List<int[]> cells = new ArrayList<>();
+    private int discCells(double x, double y, double z, double ax, double ay, double az, double radius) {
         int cx = (int) Math.floor(x) - ox, cy = (int) Math.floor(y) - oy, cz = (int) Math.floor(z) - oz;
-        cells.add(new int[]{cx, cy, cz});
-        if (radius < 0.9) return cells;
+        int count = 0;
+        discXyz[0] = cx;
+        discXyz[1] = cy;
+        discXyz[2] = cz;
+        count++;
+        if (radius < 0.9) return count;
         int n = (int) Math.min(3, Math.ceil(radius));
         for (int dx = -n; dx <= n; dx++) for (int dy = -n; dy <= n; dy++) for (int dz = -n; dz <= n; dz++) {
             if (dx == 0 && dy == 0 && dz == 0) continue;
             double along = dx * ax + dy * ay + dz * az;
             double across2 = dx * dx + dy * dy + dz * dz - along * along;
-            if (Math.abs(along) < 0.6 && across2 <= radius * radius + 0.25) cells.add(new int[]{cx + dx, cy + dy, cz + dz});
+            if (Math.abs(along) < 0.6 && across2 <= radius * radius + 0.25) {
+                int needed = (count + 1) * 3;
+                if (discXyz.length < needed) discXyz = Arrays.copyOf(discXyz, discXyz.length * 2);
+                discXyz[count * 3] = cx + dx;
+                discXyz[count * 3 + 1] = cy + dy;
+                discXyz[count * 3 + 2] = cz + dz;
+                count++;
+            }
         }
-        return cells;
+        return count;
     }
 
     /** Gauge pressure in the cell holding the world point, Pa; 0 outside the window. */

@@ -9,6 +9,8 @@ import dev.aerolith.gas.GasLayout;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
@@ -50,8 +52,6 @@ final class GasWorld {
     /** The terrain is looked at again this often; it changes only when something breaks or is placed. */
     private static final int TERRAIN_EVERY = 10;
     private static final int MAX_CRAFT_BLOCKS = 60_000;
-    /** A solid this close ahead of the nozzle makes it a pad: the gas turns and runs along the surface, so the box goes wide. */
-    static final double PAD_NEAR = 12, PAD_FAR = 18;
     private static final int PROBE_EVERY = 20, REGROUP_EVERY = 40, MEMBER_TTL = 20;
     /**
      * A nozzle counts as firing for this many ticks after it last asked. The caller need not ask about every nozzle every
@@ -279,52 +279,61 @@ final class GasWorld {
         if (group.started && tick - group.steppedTick < TICKS_PER_STEP) return;
 
         double expected = group.started && group.domain != null ? Math.max(0.3, group.domain.expectedMillis()) : 3.0;
-        if (group.domain != null && group.domain.cells() > 0 && !group.started) expected = 0.0006 * group.domain.cells();
         if (queuedMillis + expected > budgetMillis * Math.max(1, TICKS_PER_STEP)) {
             skipped++;
             if (group.domain != null) group.domain.skipped();
             return;
         }
 
-        // The group's reach and direction: centroid and spread of its outlets, mean of their axes.
+        // The shape and combined boxes follow the actual terrain geometry around the group's nozzles: shafts and open
+        // trenches/pad arms get tight fitted sub-boxes with open-pressure exits instead of one oversized cube.
         double cx = 0, cy = 0, cz = 0, ax = 0, ay = 0, az = 0;
-        double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE, minZ = Double.MAX_VALUE, maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE, maxZ = -Double.MAX_VALUE;
+        var outlets = new ArrayList<double[]>(active.size());
         for (Member m : active) {
             cx += m.start.x; cy += m.start.y; cz += m.start.z;
             ax += m.axis.x; ay += m.axis.y; az += m.axis.z;
-            minX = Math.min(minX, m.start.x); maxX = Math.max(maxX, m.start.x);
-            minY = Math.min(minY, m.start.y); maxY = Math.max(maxY, m.start.y);
-            minZ = Math.min(minZ, m.start.z); maxZ = Math.max(maxZ, m.start.z);
+            outlets.add(new double[]{m.start.x, m.start.y, m.start.z});
         }
         int n = active.size();
         cx /= n; cy /= n; cz /= n;
         Vec3 axis = new Vec3(ax, ay, az);
         axis = axis.lengthSqr() < 1e-6 ? active.getFirst().axis : axis.normalize();
-        int[] extent = {(int) Math.ceil(maxX - minX), (int) Math.ceil(maxY - minY), (int) Math.ceil(maxZ - minZ)};
-        double bx = Math.abs(axis.x), by = Math.abs(axis.y), bz = Math.abs(axis.z);
-        int dominant = bx >= by && bx >= bz ? 0 : by >= bz ? 1 : 2;
 
-        // The shape of the box follows the surroundings: near a solid straight ahead of a nozzle (a pad) the jet turns and
-        // runs along the surface, which wants width; in the open it wants length. The change has a gap, so it does not flip
-        // on the edge. A new shape starts from still air: it is rare, and the plume rebuilds in a second.
-        boolean reshape = group.domain == null;
-        if (tick >= group.nextProbe) {
+        boolean nearEdge = group.domain == null || nozzleNearEdge(group.domain, active);
+        boolean boxesChanged = false;
+        boolean moved = false;
+        if (group.domain == null || tick >= group.nextProbe || nearEdge) {
             group.nextProbe = tick + PROBE_EVERY;
-            boolean pad = false;
-            int stride = Math.max(1, n / 4);
-            for (int i = 0; i < n && !pad; i += stride) pad = solidAhead(active.get(i).start, active.get(i).axis, group.pad ? PAD_FAR : PAD_NEAR);
-            if (pad != group.pad) {
-                group.pad = pad;
-                reshape = true;
+            GasLayout.VolumePlan plan = GasLayout.planVolume(outlets, axis.x, axis.y, axis.z, terrainProbe(level));
+            GasLayout.Box bounds = plan.bounds();
+            GasDomain existing = group.domain;
+            boolean reshape = existing == null
+                    || plan.pad() != group.pad
+                    || bounds.sizeX() > existing.nx
+                    || bounds.sizeY() > existing.ny
+                    || bounds.sizeZ() > existing.nz
+                    || (long) existing.cells() > (long) bounds.cells() * 2L;
+            if (reshape) {
+                group.pad = plan.pad();
+                group.domain = new GasDomain(bounds.sizeX(), bounds.sizeY(), bounds.sizeZ());
+                moved = group.domain.place(bounds.minX(), bounds.minY(), bounds.minZ());
+                group.domain.setWorldBoxes(plan.boxes());
+                boxesChanged = true;
+                LOGGER.info("Gas domain for {} nozzle(s) is {}x{}x{} ({} boxes, {})",
+                        n, group.domain.nx, group.domain.ny, group.domain.nz,
+                        group.domain.localBoxes().size(), group.pad ? "pad" : "open air");
+                group.snapshot = null;
+                group.started = false;
+            } else {
+                boolean fitsCurrent = fitsInDomain(existing, bounds);
+                if (nearEdge || !fitsCurrent) {
+                    moved = existing.place(bounds.minX(), bounds.minY(), bounds.minZ());
+                }
+                int prevCount = existing.localBoxes().size();
+                var prevBoxes = existing.localBoxes();
+                existing.setWorldBoxes(plan.boxes());
+                boxesChanged = prevCount != existing.localBoxes().size() || !prevBoxes.equals(existing.localBoxes());
             }
-        }
-        int[] want = GasLayout.dimensions(extent, dominant, group.pad);
-        if (group.domain != null && (want[0] > group.domain.nx || want[1] > group.domain.ny || want[2] > group.domain.nz)) reshape = true;
-        if (reshape) {
-            group.domain = new GasDomain(want[0], want[1], want[2]);
-            LOGGER.info("Gas domain for {} nozzle(s) is {}x{}x{} ({})", n, want[0], want[1], want[2], group.pad ? "pad" : "open air");
-            group.snapshot = null;
-            group.started = false;
         }
         GasDomain domain = group.domain;
 
@@ -333,8 +342,7 @@ final class GasWorld {
         boolean first = !group.started;
         boolean retune = !first && Math.abs(density - domain.grid.ambientDensity()) > 0.02f * Math.max(density, 0.05f);
 
-        boolean moved = domain.follow(cx, cy, cz, axis.x, axis.y, axis.z);
-        if (moved || domain.terrainDue(TERRAIN_EVERY)) {
+        if (moved || boxesChanged || domain.terrainDue(TERRAIN_EVERY)) {
             group.incomplete = sampleTerrain(domain);
             domain.terrainSampled();
         }
@@ -356,7 +364,13 @@ final class GasWorld {
             long cpuBegan = GasDomain.cpuNanos();
             if (first) domain.grid.setAmbient(density);
             else if (retune) domain.grid.setAmbientDensity(density);
-            domain.commitSolids(jobs.stream().mapToInt(Job::mouth).filter(c -> c >= 0).toArray());
+            int[] mouths = new int[jobs.size()];
+            int mouthCount = 0;
+            for (int i = 0; i < jobs.size(); i++) {
+                int m = jobs.get(i).mouth;
+                if (m >= 0) mouths[mouthCount++] = m;
+            }
+            domain.commitSolids(mouthCount == mouths.length ? mouths : java.util.Arrays.copyOf(mouths, mouthCount));
             double c = domain.grid.soundSpeed();
             double[] trapped = new double[jobs.size()];
             for (int i = 0; i < jobs.size(); i++) {
@@ -373,7 +387,7 @@ final class GasWorld {
             double millis = (GasDomain.cpuNanos() - cpuBegan) / 1e6;
             Perf.end("gas", began);
             double[] outlet = new double[jobs.size()];
-            double peak = domain.grid.peakGaugePressure();
+            double peak = domain.grid.peakGaugePressureLastStep();
             for (int i = 0; i < jobs.size(); i++) {
                 Job j = jobs.get(i);
                 outlet[i] = Math.max(domain.gaugeAt(j.sx, j.sy, j.sz), trapped[i] * c * c);
@@ -421,31 +435,17 @@ final class GasWorld {
 
     /** A copy of the interesting cells of a domain after a step: the ones with real overpressure or heat. */
     private record Snapshot(int ox, int oy, int oz, int nx, int ny, int nz, float[] outlets, boolean[] covered, double trapped,
-            int iterations, float residual, int[] cells, float[] gauge, float[] heat) {}
+            int iterations, float residual, int[] cells, float[] gauge, float[] heat, int[] boxes) {}
 
     private static Snapshot snapshot(GasDomain domain, List<Job> jobs, double[] trapped, double soundSpeed) {
         var grid = domain.grid;
         int cap = GasTelemetry.MAX_CELLS;
-        long[] keys = new long[domain.cells()];
-        int count = 0;
-        for (int z = 0; z < domain.nz; z++) for (int y = 0; y < domain.ny; y++) for (int x = 0; x < domain.nx; x++) {
-            if (grid.isSolid(x, y, z)) continue;
-            float g = grid.gaugePressure(x, y, z), h = grid.heat(x, y, z);
-            if (Math.abs(g) < 150 && h < 40) continue;
-            float score = Math.abs(g) / 2000f + h / 500f;
-            keys[count++] = ((long) Float.floatToIntBits(score) << 32) | domain.cell(x, y, z);
-        }
-        java.util.Arrays.sort(keys, 0, count);
-        int n = Math.min(count, cap);
-        int[] cells = new int[n];
-        float[] gauge = new float[n], heat = new float[n];
-        for (int i = 0; i < n; i++) {
-            int index = (int) keys[count - 1 - i];
-            int x = index % domain.nx, y = index / domain.nx % domain.ny, z = index / (domain.nx * domain.ny);
-            cells[i] = x | y << 8 | z << 16;
-            gauge[i] = grid.gaugePressure(x, y, z);
-            heat[i] = grid.heat(x, y, z);
-        }
+        int[] rawCells = new int[cap];
+        float[] rawGauge = new float[cap], rawHeat = new float[cap];
+        int n = grid.collectTelemetry(cap, 150f, 40f, rawCells, rawGauge, rawHeat);
+        int[] cells = n == cap ? rawCells : java.util.Arrays.copyOf(rawCells, n);
+        float[] gauge = n == cap ? rawGauge : java.util.Arrays.copyOf(rawGauge, n);
+        float[] heat = n == cap ? rawHeat : java.util.Arrays.copyOf(rawHeat, n);
         int shown = Math.min(jobs.size(), GasTelemetry.MAX_OUTLETS);
         float[] outlets = new float[shown * 3];
         boolean[] covered = new boolean[shown];
@@ -458,7 +458,7 @@ final class GasWorld {
             covered[i] = jobs.get(i).covered;
         }
         return new Snapshot(domain.originX(), domain.originY(), domain.originZ(), domain.nx, domain.ny, domain.nz, outlets, covered,
-                worstTrapped, grid.iterationsLastStep(), grid.residualLastStep(), cells, gauge, heat);
+                worstTrapped, grid.iterationsLastStep(), grid.residualLastStep(), cells, gauge, heat, domain.packedLocalBoxes());
     }
 
     /** What the overlay shows for the boxes near {@code from}, nearest first. Server thread only. */
@@ -495,7 +495,7 @@ final class GasWorld {
             }
             out.add(new GasTelemetry.View(status, nozzles, s.ox, s.oy, s.oz, s.nx, s.ny, s.nz, s.outlets, s.covered,
                     (float) outlet, (float) peak, (float) s.trapped, active, (float) millis, s.iterations, s.residual,
-                    (float) force, (float) heat, walls, s.cells, s.gauge, s.heat));
+                    (float) force, (float) heat, walls, s.cells, s.gauge, s.heat, s.boxes));
         }
         return out;
     }
@@ -512,46 +512,129 @@ final class GasWorld {
         skipped = 0;
     }
 
-    /**
-     * Whether there is something solid within {@code reach} metres ahead of the nozzle, measured along its axis. One ray
-     * down the axis is not enough: a pad has a trench or a crater right under the nozzle (the jet burns one if there is
-     * none), and the ray goes down the hole. So the axis and a ring of eight rays 55 degrees off it are looked along; the
-     * slanted ones reach the same depth ahead, further to the side, and find the rim of the pad.
-     */
-    private boolean solidAhead(Vec3 start, Vec3 axis, double reach) {
-        var terrain = new ExhaustFlow.LoadedTerrain(level);
-        if (ExhaustFlow.firstContact(terrain, List.of(), start, start.add(axis.scale(reach))) != null) return true;
-        Vec3 helper = Math.abs(axis.y) < 0.9 ? new Vec3(0, 1, 0) : new Vec3(1, 0, 0);
-        Vec3 u = axis.cross(helper).normalize(), v = axis.cross(u);
-        double along = Math.cos(Math.toRadians(55)), across = Math.sin(Math.toRadians(55));
-        for (int k = 0; k < 8; k++) {
-            double angle = k * Math.PI / 4;
-            Vec3 direction = axis.scale(along).add(u.scale(across * Math.cos(angle))).add(v.scale(across * Math.sin(angle)));
-            if (ExhaustFlow.firstContact(terrain, List.of(), start, start.add(direction.scale(reach / along))) != null) return true;
+    private static boolean nozzleNearEdge(GasDomain domain, List<Member> active) {
+        if (!domain.isPlaced()) return true;
+        int ox = domain.originX(), oy = domain.originY(), oz = domain.originZ();
+        for (Member m : active) {
+            int ix = (int) Math.floor(m.start.x) - ox;
+            int iy = (int) Math.floor(m.start.y) - oy;
+            int iz = (int) Math.floor(m.start.z) - oz;
+            if (ix < 4 || iy < 4 || iz < 4 || ix >= domain.nx - 4 || iy >= domain.ny - 4 || iz >= domain.nz - 4) {
+                return true;
+            }
         }
         return false;
     }
 
-    /** A cell holds terrain if a block with a real collision shape fills most of it. Returns whether chunks were missing. */
-    private boolean sampleTerrain(GasDomain domain) {
+    private static boolean fitsInDomain(GasDomain domain, GasLayout.Box bounds) {
+        return bounds.minX() >= domain.originX() && bounds.maxX() <= domain.originX() + domain.nx
+                && bounds.minY() >= domain.originY() && bounds.maxY() <= domain.originY() + domain.ny
+                && bounds.minZ() >= domain.originZ() && bounds.maxZ() <= domain.originZ() + domain.nz;
+    }
+
+    private static GasLayout.BlockProbe terrainProbe(ServerLevel level) {
         var terrain = new ExhaustFlow.LoadedTerrain(level);
         var pos = new BlockPos.MutableBlockPos();
-        for (int z = 0; z < domain.nz; z++) for (int y = 0; y < domain.ny; y++) for (int x = 0; x < domain.nx; x++) {
-            pos.set(domain.originX() + x, domain.originY() + y, domain.originZ() + z);
+        return (wx, wy, wz) -> {
+            pos.set(wx, wy, wz);
             BlockState state = terrain.getBlockState(pos);
-            byte solid = 0;
-            if (!state.isAir() && state.getFluidState().isEmpty()) {
-                var shape = state.getCollisionShape(terrain, pos);
-                if (!shape.isEmpty()) {
-                    var box = shape.bounds();
-                    solid = (byte) (box.getXsize() * box.getYsize() * box.getZsize() >= 0.4 ? 1 : 0);
+            if (state.isAir() || !state.getFluidState().isEmpty()) return false;
+            if (state.isCollisionShapeFullBlock(terrain, pos)) return true;
+            var shape = state.getCollisionShape(terrain, pos);
+            if (shape.isEmpty()) return false;
+            var box = shape.bounds();
+            return box.getXsize() * box.getYsize() * box.getZsize() >= 0.4;
+        };
+    }
+
+    /** A cell holds terrain if a block with a real collision shape fills most of it. Scans only cells inside combined boxes. */
+    private boolean sampleTerrain(GasDomain domain) {
+        java.util.Arrays.fill(domain.terrain, (byte) 0);
+        java.util.Arrays.fill(domain.craft, (byte) 0);
+        var terrain = new ExhaustFlow.LoadedTerrain(level);
+        var pos = new BlockPos.MutableBlockPos();
+        int ox = domain.originX(), oy = domain.originY(), oz = domain.originZ();
+        int nx = domain.nx, ny = domain.ny, nz = domain.nz;
+        var boxes = domain.localBoxes();
+        int uMinX = nx, uMinY = ny, uMinZ = nz, uMaxX = 0, uMaxY = 0, uMaxZ = 0;
+        for (var b : boxes) {
+            uMinX = Math.min(uMinX, b.minX());
+            uMinY = Math.min(uMinY, b.minY());
+            uMinZ = Math.min(uMinZ, b.minZ());
+            uMaxX = Math.max(uMaxX, b.maxX());
+            uMaxY = Math.max(uMaxY, b.maxY());
+            uMaxZ = Math.max(uMaxZ, b.maxZ());
+        }
+        if (uMinX >= uMaxX || uMinY >= uMaxY || uMinZ >= uMaxZ) return false;
+        int minY = Math.max(oy + uMinY, level.getMinY());
+        int maxY = Math.min(oy + uMaxY, level.getMinY() + level.getHeight());
+        boolean incomplete = false;
+        if (minY >= maxY) return false;
+
+        int cx0 = (ox + uMinX) >> 4, cx1 = (ox + uMaxX - 1) >> 4;
+        int cz0 = (oz + uMinZ) >> 4, cz1 = (oz + uMaxZ - 1) >> 4;
+        int sy0 = minY >> 4, sy1 = (maxY - 1) >> 4;
+        var source = level.getChunkSource();
+
+        for (int cz = cz0; cz <= cz1; cz++) {
+            int zStart = Math.max(oz + uMinZ, cz << 4);
+            int zEnd = Math.min(oz + uMaxZ, (cz << 4) + 16);
+            for (int cx = cx0; cx <= cx1; cx++) {
+                int xStart = Math.max(ox + uMinX, cx << 4);
+                int xEnd = Math.min(ox + uMaxX, (cx << 4) + 16);
+                if (!chunkOverlapsAnyBox(boxes, xStart - ox, zStart - oz, xEnd - ox, zEnd - oz)) continue;
+                LevelChunk chunk = source.getChunkNow(cx, cz);
+                if (chunk == null) {
+                    incomplete = true;
+                    continue;
+                }
+                LevelChunkSection[] sections = chunk.getSections();
+                for (int sy = sy0; sy <= sy1; sy++) {
+                    int sIdx = level.getSectionIndex(sy << 4);
+                    if (sIdx < 0 || sIdx >= sections.length) continue;
+                    LevelChunkSection section = sections[sIdx];
+                    if (section.hasOnlyAir()) continue;
+                    int yStart = Math.max(minY, sy << 4);
+                    int yEnd = Math.min(maxY, (sy << 4) + 16);
+                    for (int wz = zStart; wz < zEnd; wz++) {
+                        int lz = wz - oz;
+                        int sz = wz & 15;
+                        for (int wy = yStart; wy < yEnd; wy++) {
+                            int ly = wy - oy;
+                            int s_y = wy & 15;
+                            int row = (lz * ny + ly) * nx;
+                            for (int wx = xStart; wx < xEnd; wx++) {
+                                int lx = wx - ox;
+                                int cell = row + lx;
+                                if (domain.region[cell] == 0) continue;
+                                BlockState state = section.getBlockState(wx & 15, s_y, sz);
+                                if (state.isAir() || !state.getFluidState().isEmpty()) continue;
+                                pos.set(wx, wy, wz);
+                                byte solid = 0;
+                                if (state.isCollisionShapeFullBlock(terrain, pos)) {
+                                    solid = 1;
+                                } else {
+                                    var shape = state.getCollisionShape(terrain, pos);
+                                    if (!shape.isEmpty()) {
+                                        var box = shape.bounds();
+                                        if (box.getXsize() * box.getYsize() * box.getZsize() >= 0.4) solid = 1;
+                                    }
+                                }
+                                if (solid != 0) domain.terrain[cell] = 1;
+                            }
+                        }
+                    }
                 }
             }
-            int cell = domain.cell(x, y, z);
-            domain.terrain[cell] = solid;
-            domain.craft[cell] = 0;
         }
-        return terrain.incomplete;
+        return incomplete || terrain.incomplete;
+    }
+
+    private static boolean chunkOverlapsAnyBox(List<GasLayout.Box> boxes, int lx0, int lz0, int lx1, int lz1) {
+        for (var b : boxes) {
+            if (b.maxX() > lx0 && b.minX() < lx1 && b.maxZ() > lz0 && b.minZ() < lz1) return true;
+        }
+        return false;
     }
 
     /** Fills the craft mask from the blocks of every craft in the window. Returns true if a limit was hit. */
@@ -603,23 +686,31 @@ final class GasWorld {
      */
     private List<List<GasSample.WallLoad>> collectWalls(GasDomain domain, List<CraftEntity> owners, List<Job> jobs) {
         var loads = new HashMap<Key, Load>();
-        domain.grid.forEachWallFace((sx, sy, sz, nx, ny, nz, gauge, watts, area) -> {
-            if (Math.abs(gauge) < 300 && watts < 1000) return;
-            int cell = domain.cell(sx, sy, sz);
+        double[] faces = domain.grid.collectWallFaces(300f, 1000f);
+        double area = (double) domain.grid.h * domain.grid.h;
+        int nx = domain.nx, ny = domain.ny;
+        int ox = domain.originX(), oy = domain.originY(), oz = domain.originZ();
+        for (int i = 0; i < faces.length; i += 6) {
+            int cell = (int) faces[i];
+            int sx = cell % nx;
+            int sy = (cell / nx) % ny;
+            int sz = cell / (nx * ny);
+            double fnx = faces[i + 1], fny = faces[i + 2], fnz = faces[i + 3];
+            double gauge = faces[i + 4], watts = faces[i + 5];
             int owner = domain.craft[cell] != 0 ? domain.owner[cell] : 0;
-            long block = owner == 0 ? BlockPos.asLong(domain.originX() + sx, domain.originY() + sy, domain.originZ() + sz) : domain.block[cell];
+            long block = owner == 0 ? BlockPos.asLong(ox + sx, oy + sy, oz + sz) : domain.block[cell];
             var load = loads.computeIfAbsent(new Key(owner, block), k -> new Load());
             double force = gauge * area;
             // The gas pushes the wall away from itself: against the normal, which points from the wall into the gas.
-            load.fx -= nx * force;
-            load.fy -= ny * force;
-            load.fz -= nz * force;
+            load.fx -= fnx * force;
+            load.fy -= fny * force;
+            load.fz -= fnz * force;
             load.heat += watts;
-            load.px += domain.originX() + sx + 0.5;
-            load.py += domain.originY() + sy + 0.5;
-            load.pz += domain.originZ() + sz + 0.5;
+            load.px += ox + sx + 0.5;
+            load.py += oy + sy + 0.5;
+            load.pz += oz + sz + 0.5;
             load.faces++;
-        });
+        }
         var per = new ArrayList<List<GasSample.WallLoad>>(jobs.size());
         for (int i = 0; i < jobs.size(); i++) per.add(new ArrayList<>());
         var handles = new CraftHandle[owners.size() + 1];

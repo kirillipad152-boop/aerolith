@@ -64,9 +64,29 @@ final class NativeSmoke {
                 throw new AssertionError("The native aerodynamic load did not reach the telemetry");
             }
             NativePhysics.removeBody(world, panel);
+            checkGas();
             checkCapacity(world);
         } finally {
             NativePhysics.destroyWorld(world);
+        }
+    }
+
+    private static void checkGas() {
+        try (var grid = new dev.aerolith.gas.GasGrid(16, 16, 16, 1f)) {
+            grid.setAmbient(1.225f);
+            grid.setSolid(8, 4, 8, true);
+            for (int i = 0; i < 6; i++) {
+                grid.inject(8, 8, 8, 120, 0, -50, 0, 2000, 1, 0.05);
+                grid.step(0.05f);
+            }
+            float peak = grid.peakGaugePressureLastStep();
+            float h6 = grid.heat(8, 6, 8);
+            float h7 = grid.heat(8, 7, 8);
+            float h8 = grid.heat(8, 8, 8);
+            if (!(peak > 0) || !(Math.max(h6, Math.max(h7, h8)) > 10)) {
+                throw new AssertionError("The native gas solver did not produce expected plume/pressure: peak="
+                        + peak + " h6=" + h6 + " h7=" + h7 + " h8=" + h8);
+            }
         }
     }
 

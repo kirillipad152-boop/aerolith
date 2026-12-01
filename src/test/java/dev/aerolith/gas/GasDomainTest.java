@@ -1,5 +1,7 @@
 package dev.aerolith.gas;
 
+import java.util.List;
+
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -149,5 +151,78 @@ class GasDomainTest {
         assertTrue(east > 5 && west > 5 && north > 5 && south > 5, "hot gas runs eleven cells out along the pad: " + east + " " + west + " " + north + " " + south);
         assertEquals(east, west, 0.35 * Math.max(east, west) + 1, "symmetric east-west");
         assertEquals(north, south, 0.35 * Math.max(north, south) + 1, "symmetric north-south");
+    }
+
+    @Test
+    void verticalJetInPadPyramidIsSymmetricInGridAndTelemetry() {
+        var d = new GasDomain(44, 18, 44);
+        d.follow(100.5, 200.5, 300.5, 0, -1, 0);
+        d.grid.setAmbient(1.225f);
+        int cx = (int) Math.floor(100.5) - d.originX();
+        int cy = (int) Math.floor(200.5) - d.originY();
+        int cz = (int) Math.floor(300.5) - d.originZ();
+        int floorY = Math.max(0, cy - 11);
+        for (int x = 0; x < 44; x++) for (int z = 0; z < 44; z++) for (int y = 0; y <= floorY; y++) d.terrain[d.cell(x, y, z)] = 1;
+        for (int r = 1; r <= 3; r++) {
+            for (int dx = -r; dx <= r; dx++) for (int dz = -r; dz <= r; dz++) {
+                d.terrain[d.cell(cx + dx, floorY + 4 - r, cz + dz)] = 1;
+            }
+        }
+        d.terrainSampled();
+        fire(d, 100.5, 200.5, 300.5, 0, -1, 0, 80, 287);
+        int floorAir = floorY + 1;
+        float east = d.grid.heat(cx + 10, floorAir, cz), west = d.grid.heat(cx - 10, floorAir, cz);
+        float north = d.grid.heat(cx, floorAir, cz + 10), south = d.grid.heat(cx, floorAir, cz - 10);
+        int[] cells = new int[1200];
+        float[] g = new float[1200], h = new float[1200];
+        int n = d.grid.collectTelemetry(1200, 150f, 40f, cells, g, h);
+        int nPosX = 0, nNegX = 0, nPosZ = 0, nNegZ = 0;
+        for (int i = 0; i < n; i++) {
+            int px = cells[i] & 255, pz = (cells[i] >> 16) & 255;
+            if (px > cx + 2) nPosX++;
+            if (px < cx - 2) nNegX++;
+            if (pz > cz + 2) nPosZ++;
+            if (pz < cz - 2) nNegZ++;
+        }
+        assertTrue(east > 5 && west > 5 && north > 5 && south > 5,
+                "east=" + east + " west=" + west + " north=" + north + " south=" + south
+                        + " counts +x=" + nPosX + " -x=" + nNegX + " +z=" + nPosZ + " -z=" + nNegZ);
+        assertEquals(east, west, 0.35 * Math.max(east, west) + 5,
+                "E/W: east=" + east + " west=" + west + " +x=" + nPosX + " -x=" + nNegX);
+        assertEquals(north, south, 0.35 * Math.max(north, south) + 5,
+                "N/S: north=" + north + " south=" + south + " +z=" + nPosZ + " -z=" + nNegZ);
+        assertTrue(nPosX > 20 && nNegX > 20 && nPosZ > 20 && nNegZ > 20,
+                "telemetry shows all 4 sides: +x=" + nPosX + " -x=" + nNegX + " +z=" + nPosZ + " -z=" + nNegZ);
+    }
+
+    @Test
+    void combinedRegionMaskFlowsThroughTrenchArmAndSkipsOutsideCells() {
+        var d = new GasDomain(32, 24, 24);
+        d.place(0, 0, 0);
+        d.setWorldBoxes(List.of(
+                new GasLayout.Box(0, 0, 0, 16, 24, 16),
+                new GasLayout.Box(12, 0, 4, 32, 10, 12)
+        ));
+        d.grid.setAmbient(1.225f);
+        // Solid floor y <= 1 everywhere, shaft wall at x = 2..3 blocking -X escape so plume turns into +X trench arm.
+        for (int x = 0; x < 32; x++) {
+            for (int z = 0; z < 24; z++) {
+                d.terrain[d.cell(x, 0, z)] = 1;
+                d.terrain[d.cell(x, 1, z)] = 1;
+            }
+        }
+        for (int z = 4; z <= 12; z++) {
+            for (int y = 2; y <= 9; y++) {
+                d.terrain[d.cell(4, y, z)] = 1;
+            }
+        }
+        d.terrainSampled();
+        fire(d, 8.5, 16.5, 8.5, 0, -1, 0, 60, 200);
+        float inArmHeat = d.grid.heat(22, 4, 8);
+        assertTrue(inArmHeat > 20, "hot exhaust reaches inside the +X trench arm: " + inArmHeat);
+        assertTrue(d.grid.gaugePressure(28, 4, 8) > -15_000f,
+                "open exit vents without strong negative pressure bounce: " + d.grid.gaugePressure(28, 4, 8));
+        assertEquals(0f, d.grid.heat(24, 18, 8), 1e-6f, "cells outside combined boxes stay untouched");
+        assertEquals(0f, d.grid.gaugePressure(24, 18, 8), 1f, "cells outside combined boxes remain at ambient pressure");
     }
 }

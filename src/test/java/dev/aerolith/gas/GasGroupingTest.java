@@ -63,10 +63,40 @@ class GasGroupingTest {
 
     @Test
     void oneEngineKeepsTheBoxesOfBefore() {
-        assertEquals("24x24x24", dims(new int[]{0, 0, 0}, 1, false));
-        assertEquals("40x16x40", dims(new int[]{0, 0, 0}, 1, true));
-        assertEquals("16x40x40", dims(new int[]{0, 0, 0}, 0, true));
-        assertEquals("40x16x40", dims(new int[]{4, 0, 4}, 1, true), "nine engines three metres apart still fit the pad box");
+        assertEquals("24x48x24", dims(new int[]{0, 0, 0}, 1, false));
+        assertEquals("48x24x24", dims(new int[]{0, 0, 0}, 0, false));
+        assertEquals("44x18x44", dims(new int[]{0, 0, 0}, 1, true));
+        assertEquals("18x44x44", dims(new int[]{0, 0, 0}, 0, true));
+        assertEquals("44x18x44", dims(new int[]{4, 0, 4}, 1, true), "nine engines three metres apart still fit the pad box");
+    }
+
+    @Test
+    void planVolumeBuildsCombinedBoxesAlongOpenTrenchAndStaysCompact() {
+        // Nozzle at (100.5, 72.5, 200.5) pointing down into a pit at y=65 whose only exit is a +X trench (y=65..70, z=198..203).
+        GasLayout.BlockProbe probe = (wx, wy, wz) -> {
+            if (wy <= 64) return true;
+            if (wx >= 96 && wx <= 104 && wz >= 196 && wz <= 204 && wy <= 71) {
+                boolean openShaft = Math.abs(wx - 100) <= 1 && Math.abs(wz - 200) <= 1 && wy >= 65;
+                boolean openTrenchMouth = wx > 101 && Math.abs(wz - 200) <= 2 && wy >= 65 && wy <= 69;
+                return !openShaft && !openTrenchMouth;
+            }
+            return false;
+        };
+        var plan = GasLayout.planVolume(List.of(new double[]{100.5, 72.5, 200.5}), 0, -1, 0, probe);
+        assertTrue(plan.pad(), "ground/pit ahead triggers pad layout");
+        assertTrue(plan.boxes().size() >= 2, "combines shaft and open trench arm boxes: " + plan.boxes().size());
+        assertTrue(plan.bounds().maxX() >= 115, "+X trench reaches far along open side: " + plan.bounds().maxX());
+        assertTrue(plan.bounds().minX() >= 91, "closed -X side stays compact: " + plan.bounds().minX());
+        assertTrue(plan.bounds().cells() <= GasLayout.MAX_CELLS);
+    }
+
+    @Test
+    void planVolumeInOpenAirFitsSingleElongatedBox() {
+        var plan = GasLayout.planVolume(List.of(new double[]{100.5, 120.5, 200.5}), 0, -1, 0, (wx, wy, wz) -> false);
+        assertTrue(!plan.pad(), "empty air stays open-air mode");
+        assertEquals(1, plan.boxes().size(), "open air uses one slim box");
+        assertTrue(plan.bounds().sizeY() > plan.bounds().sizeX(), "elongated along jet axis");
+        assertTrue(plan.bounds().cells() <= GasLayout.MAX_CELLS);
     }
 
     private static String dims(int[] extent, int dominant, boolean pad) {

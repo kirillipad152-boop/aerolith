@@ -1,14 +1,10 @@
 package dev.aerolith;
 
-import java.io.IOException;
-import java.io.InputStream;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.Locale;
+import dev.aerolith.gas.NativeGas;
 
 final class NativePhysics {
     static {
-        load();
+        NativeGas.ensureLoaded();
     }
 
     private NativePhysics() {}
@@ -53,52 +49,4 @@ final class NativePhysics {
     static native double[] step(long world, double windX, double windY, double windZ);
     // Pose count and pose values, then per watched body: id, count, and local application point xyz and force xyz in N.
     static native double[] stepWithAirLoads(long world, double windX, double windY, double windZ, long[] watched);
-
-    private static void load() {
-        String osName = System.getProperty("os.name");
-        String archName = System.getProperty("os.arch");
-        String osKey = osName.toLowerCase(Locale.ROOT);
-        String os = osKey.startsWith("linux") ? "linux"
-                : osKey.startsWith("mac") ? "macos"
-                : osKey.startsWith("windows") ? "windows" : null;
-        String arch = switch (archName.toLowerCase(Locale.ROOT)) {
-            case "amd64", "x86_64" -> "x86_64";
-            case "arm64", "aarch64" -> "aarch64";
-            default -> null;
-        };
-        if (os == null || arch == null) {
-            throw new UnsatisfiedLinkError("Aerolith native physics does not support " + osName + " / " + archName
-                    + ". Use a 64-bit x86 or ARM JVM on Linux (glibc), macOS, or Windows.");
-        }
-
-        String filename = System.mapLibraryName("aerolith_physics");
-        String resource = "/natives/" + os + "-" + arch + "/" + filename;
-        Path library;
-        try (InputStream stream = NativePhysics.class.getResourceAsStream(resource)) {
-            if (stream == null) {
-                throw new UnsatisfiedLinkError("Aerolith is missing " + resource
-                        + ". Install a jar built for this platform, or build Aerolith on it.");
-            }
-            Path directory = Files.createTempDirectory("aerolith-");
-            directory.toFile().deleteOnExit();
-            library = directory.resolve(filename);
-            library.toFile().deleteOnExit();
-            Files.copy(stream, library);
-        } catch (IOException failure) {
-            throw loadError("Aerolith could not extract " + resource + "; check that java.io.tmpdir is writable.", failure);
-        }
-
-        try {
-            System.load(library.toAbsolutePath().toString());
-        } catch (UnsatisfiedLinkError failure) {
-            throw loadError("Aerolith could not load " + resource
-                    + "; check native dependencies and that java.io.tmpdir allows loading libraries.", failure);
-        }
-    }
-
-    private static UnsatisfiedLinkError loadError(String message, Throwable cause) {
-        UnsatisfiedLinkError error = new UnsatisfiedLinkError(message);
-        error.initCause(cause);
-        return error;
-    }
 }

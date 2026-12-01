@@ -23,6 +23,8 @@ mod crafts;
 mod environment;
 mod fluids;
 mod free_flight;
+mod gas;
+mod gas_bridge;
 #[cfg(test)]
 mod tests;
 
@@ -282,7 +284,7 @@ struct Profile {
 }
 
 /// Shared by all worlds; leave cores for both the server tick and the client render thread.
-static WORKERS: LazyLock<Option<ThreadPool>> = LazyLock::new(|| {
+pub(crate) static WORKERS: LazyLock<Option<ThreadPool>> = LazyLock::new(|| {
     let threads = std::env::var("AEROLITH_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())

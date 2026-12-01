@@ -4,7 +4,7 @@ plugins {
 }
 
 group = 'dev.aerolith'
-version = '0.4.20'
+version = '0.4.21'
 java.toolchain.languageVersion = JavaLanguageVersion.of(25)
 
 def neoVersion = '26.3.0.118'

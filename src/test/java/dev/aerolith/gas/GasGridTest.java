@@ -227,4 +227,32 @@ class GasGridTest {
         for (int i = 0; i < 100; i++) { open.inject(6, 10, 10, 12, 30, 0, 0, 0, 1, DT); open.step(DT); }
         assertTrue(open.excessMass() < 0.25 * fedRoom, "open air carries it off: " + open.excessMass() + " of " + fedRoom + " kg left");
     }
+
+    @Test
+    void verticalJetOnPlateIsSymmetricAlongXAndZ() {
+        int nx = 41, ny = 29, nz = 41;
+        var grid = new GasGrid(nx, ny, nz, 1f);
+        grid.setAmbient(1.225f);
+        for (int x = 0; x < nx; x++) for (int z = 0; z < nz; z++) for (int y = 0; y <= 4; y++) grid.setSolid(x, y, z, true);
+        // Add a symmetric pyramid ridge under the nozzle (centered at 20,20)
+        for (int r = 1; r <= 4; r++) {
+            for (int dx = -r; dx <= r; dx++) for (int dz = -r; dz <= r; dz++) {
+                grid.setSolid(20 + dx, 9 - r, 20 + dz, true);
+            }
+        }
+        for (int i = 0; i < 60; i++) {
+            grid.inject(20, 20, 20, 30, 0, -50, 0, 1500, 1, DT);
+            grid.step(DT);
+        }
+        for (int d = 2; d <= 10; d += 2) {
+            float hxPos = grid.heat(20 + d, 6, 20), hxNeg = grid.heat(20 - d, 6, 20);
+            float hzPos = grid.heat(20, 6, 20 + d), hzNeg = grid.heat(20, 6, 20 - d);
+            assertEquals(hxPos, hxNeg, 0.08f * Math.max(1f, Math.max(hxPos, hxNeg)) + 5f,
+                    "X symmetry at d=" + d + ": +x=" + hxPos + " -x=" + hxNeg);
+            assertEquals(hzPos, hzNeg, 0.08f * Math.max(1f, Math.max(hzPos, hzNeg)) + 5f,
+                    "Z symmetry at d=" + d + ": +z=" + hzPos + " -z=" + hzNeg);
+            assertEquals(hxPos, hzPos, 0.08f * Math.max(1f, Math.max(hxPos, hzPos)) + 5f,
+                    "XZ symmetry at d=" + d + ": +x=" + hxPos + " +z=" + hzPos);
+        }
+    }
 }
