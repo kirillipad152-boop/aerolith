@@ -100,6 +100,14 @@ public final class InternalApi {
         return StructureTransfer.dock(level, resolved, craft.entity());
     }
 
+    @Nullable
+    public static CraftHandle transferCraft(CraftHandle craft, ServerLevel destination, Vec3 centerOfMass,
+            Vec3 linearVelocity, Quaternionf orientation, Vec3 angularVelocity) {
+        CraftEntity entity = craft.entity();
+        return CraftTransfer.move(entity, destination, centerOfMass, linearVelocity, orientation, angularVelocity)
+                ? handle(entity) : null;
+    }
+
     public static void setWind(ServerLevel level, Vec3 wind) {
         WorldPhysics.of(level).wind(wind);
     }

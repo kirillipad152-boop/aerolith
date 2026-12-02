@@ -80,6 +80,7 @@ final class GameTests {
         add("crossaxesandhullopeningsstayempty", "default", 100, false, HullCollisionGameTests::crossAxesAndHullOpeningsStayEmpty);
         add("placementseesbothsidesofacolumnandtrackshullchanges", "default", 100, false, HullCollisionGameTests::placementSeesBothSidesOfAColumnAndTracksHullChanges);
         add("trackingkeepscraftresourcesoutsidechunks", "default", 100, false, CraftTrackingGameTests::trackingKeepsCraftResourcesOutsideChunks);
+        add("crafttransferswithcargoandseatedplayer", "aerolith_transfer", 100, false, CraftTransferGameTests::transfersWithCargoAndSeatedPlayer);
         add("fastflightandplottickswithoutloadingchunks", "default", 160, false, CraftTrackingGameTests::fastFlightAndPlotTicksWithoutLoadingChunks);
         add("commandtestsflightthroughunloadedchunks", "aerolith_testflight", 150, false,
                 CraftTrackingGameTests::commandTestsFlightThroughUnloadedChunks);

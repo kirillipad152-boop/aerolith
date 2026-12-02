@@ -16,6 +16,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import org.joml.Quaternionf;
 
 /**
  * Primary public entry point for external mods integrating with Aerolith physics crafts.
@@ -97,6 +98,26 @@ public final class AerolithApi {
         Objects.requireNonNull(level, "level");
         Objects.requireNonNull(craft, "craft");
         return InternalApi.disassemble(level, craft, actor);
+    }
+
+    /**
+     * Moves a live, unanchored craft to a different dimension on the same server. Call on the server thread.
+     * The destination pose is given by the world-space center of mass and orientation, with world-space velocities
+     * in m/s and rad/s. The saved speed limit is raised if needed for the requested linear velocity;
+     * normal physics limits otherwise apply. The caller chooses a clear arrival site.
+     *
+     * <p>The craft, its plot, and its supported riding tree keep their identities. Connected server players may ride
+     * directly or through {@link CraftTransferPassenger} entities. Unmounted deck occupants are not moved.
+     * Returns empty for unsupported passengers, an invalid craft or destination, or a destination veto; in those cases
+     * the craft and its riders stay in the source dimension. Travel and join vetoes run before any entity moves, so
+     * join listeners should use the event's destination level. Listeners must not otherwise relocate the riding tree.
+     */
+    public static Optional<CraftHandle> transferCraft(CraftHandle craft, ServerLevel destination, Vec3 centerOfMass,
+            Vec3 linearVelocity, Quaternionf orientation, Vec3 angularVelocity) {
+        return Optional.ofNullable(InternalApi.transferCraft(Objects.requireNonNull(craft, "craft"),
+                Objects.requireNonNull(destination, "destination"), Objects.requireNonNull(centerOfMass, "centerOfMass"),
+                Objects.requireNonNull(linearVelocity, "linearVelocity"),
+                Objects.requireNonNull(orientation, "orientation"), Objects.requireNonNull(angularVelocity, "angularVelocity")));
     }
 
     /** Sets dimension wind velocity in m/s. */

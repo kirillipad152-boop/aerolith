@@ -514,7 +514,7 @@ public final class CraftEntity extends Entity {
         if (level().isClientSide()) {
             clientRelease.accept(this);
         } else {
-            releasePlotLoading();
+            if (!CraftTransfer.keepsPlot(this)) releasePlotLoading();
         }
     }
 
@@ -753,6 +753,23 @@ public final class CraftEntity extends Entity {
         state[1] = getY();
         state[2] = getZ();
         return state;
+    }
+
+    void setTransferPose(double[] state, double speedLimit) {
+        System.arraycopy(state, 0, motion, 0, motion.length);
+        entityData.set(ROTATION, motionRotation());
+        entityData.set(FAST_VACUUM_DECK, false);
+        longPhysicsPose = null;
+        flightSpeedLimit = speedLimit;
+        setPos(state[0], state[1], state[2]);
+        setOldPosAndRot();
+    }
+
+    void moveQueuedPushes(Vec3 from, Vec3 to, Quaternionf rotation) {
+        for (Vec3[] push : pushes) {
+            push[0] = to.add(Hull.rotate(rotation, push[0].subtract(from)));
+            push[1] = Hull.rotate(rotation, push[1]);
+        }
     }
 
     void applyNative(double[] state, int offset) {

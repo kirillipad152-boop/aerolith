@@ -15,6 +15,8 @@
     "DistanceManagerPlotMixin",
     "EntityCollisionMixin",
     "EntityFluidMixin",
+    "EntityManagerTransferAccess",
+    "EntityTransferAccess",
     "FlowingFluidMixin",
     "LevelChunkPlotMixin",
     "LightEngineAccess",
@@ -26,7 +28,9 @@
     "PlayerReachMixin",
     "ServerChunkCachePlotMixin",
     "ServerLevelAccess",
-    "ServerLevelPlotMixin"
+    "ServerLevelPlotMixin",
+    "ServerLevelTransferMixin",
+    "ServerPlayerTransferMixin"
   ],
   "client": [
     "CraftCoastClientMixin",

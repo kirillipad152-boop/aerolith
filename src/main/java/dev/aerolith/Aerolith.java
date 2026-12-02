@@ -47,7 +47,6 @@ public final class Aerolith {
         modBus.addListener(Aerolith::creativeTab);
         modBus.addListener(AerolithParts::creativeTab);
         modBus.addListener(Network::register);
-        NeoForge.EVENT_BUS.addListener(WorldPhysics::onJoin);
         NeoForge.EVENT_BUS.addListener(WorldPhysics::onLeave);
         NeoForge.EVENT_BUS.addListener(WorldPhysics::onTick);
         NeoForge.EVENT_BUS.addListener(WorldPhysics::onLoad);

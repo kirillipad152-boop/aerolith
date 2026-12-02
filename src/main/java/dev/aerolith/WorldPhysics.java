@@ -34,7 +34,6 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
-import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
 import net.neoforged.neoforge.event.entity.EntityLeaveLevelEvent;
 import net.neoforged.neoforge.event.level.ChunkEvent;
 import net.neoforged.neoforge.event.level.LevelEvent;
@@ -186,12 +185,6 @@ public final class WorldPhysics {
 
     static boolean chunkLoaded(ServerLevel level, BlockPos p) {
         return level.getChunkSource().getChunkNow(p.getX() >> 4, p.getZ() >> 4) != null;
-    }
-
-    static void onJoin(EntityJoinLevelEvent event) {
-        if (event.getLevel() instanceof ServerLevel level && event.getEntity() instanceof CraftEntity craft) {
-            of(level).track(craft);
-        }
     }
 
     void track(CraftEntity craft) {
