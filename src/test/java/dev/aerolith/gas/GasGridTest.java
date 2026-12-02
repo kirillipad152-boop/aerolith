@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class GasGridTest {
@@ -27,6 +28,54 @@ class GasGridTest {
         assertEquals(mass, grid.totalMass(), mass * 1e-6);
         assertEquals(0, grid.cellsLastStep(), "nothing is happening, so nothing is stepped");
         assertEquals(0, grid.peakGaugePressure(), 1e-3);
+    }
+
+    @Test
+    void wallFacesFollowEditsEvenBeforeSteppingAndAtAPartialBrickEdge() {
+        try (var grid = new GasGrid(9, 7, 9, 1f)) {
+            grid.inject(6, 4, 6, 20, 0, 0, 0, 500, 1, DT);
+            grid.step(DT);
+            assertEquals(0, grid.collectWallFaces(0f, 0f).length);
+            grid.setSolid(8, 6, 8, true);
+            for (int i = 0; i < 2; i++) {
+                double[] faces = grid.collectWallFaces(0f, 0f);
+                assertEquals(3 * 7, faces.length, "only the three inward faces of the corner exist");
+                int normals = 0;
+                for (int f = 0; f < faces.length; f += 7) {
+                    assertEquals(grid.index(8, 6, 8), (int) faces[f]);
+                    for (int a = 0; a < 3; a++) if (faces[f + a + 1] == -1) normals |= 1 << a;
+                }
+                assertEquals(7, normals);
+                grid.step(DT);
+            }
+            grid.clearSolids();
+            assertEquals(0, grid.collectWallFaces(0f, 0f).length);
+            grid.shift(2, 0, 0);
+            grid.step(DT);
+            assertEquals(0, grid.collectWallFaces(0f, 0f).length);
+        }
+    }
+
+    @Test
+    void cachedPressureMatrixMatchesRebuildingDuringFlight() {
+        try (var warm = new GasGrid(23, 15, 17, 1f); var rebuilt = new GasGrid(23, 15, 17, 1f)) {
+            GasGrid[] grids = {warm, rebuilt};
+            for (int t = 0; t < 32; t++) {
+                for (var g : grids) {
+                    if (t == 8 || t == 12) g.setSolid(7, 7, 8, t == 8);
+                    if (t == 16) g.shift(2, 1, -1);
+                    if (t == 20) g.setSoundSpeed(215);
+                    if (t == 24) g.setAmbientDensity(0.7f);
+                    g.inject(4 + t / 12, 7, 8, 63, 35, -12, 8, 700, 1, DT);
+                    if (g == rebuilt) g.setSoundSpeed(g.soundSpeed()); // invalidate without changing the equation
+                    g.step(t < 12 || t > 24 ? DT : 2 * DT);
+                }
+                assertEquals(rebuilt.iterationsLastStep(), warm.iterationsLastStep());
+                assertEquals(rebuilt.residualLastStep(), warm.residualLastStep());
+                assertEquals(rebuilt.kineticEnergy(), warm.kineticEnergy());
+                assertEquals(rebuilt.peakGaugePressureLastStep(), warm.peakGaugePressureLastStep());
+            }
+        }
     }
 
     @Test
@@ -196,6 +245,24 @@ class GasGridTest {
     }
 
     @Test
+    void heatAndSmokeTakeTheSamePathInADiagonalPlume() {
+        try (var grid = new GasGrid(23, 17, 15, 1f)) {
+            grid.setHeatDecaySeconds(0);
+            for (int i = 0; i < 16; i++) {
+                grid.inject(4, 5, 6, 40, 35, 18, 12, 512, 0.5, DT);
+                grid.step(DT);
+            }
+            int plume = 0;
+            for (int z = 0; z < grid.nz; z++) for (int y = 0; y < grid.ny; y++) for (int x = 0; x < grid.nx; x++) {
+                float heat = grid.heat(x, y, z);
+                assertEquals(1024f * grid.fume(x, y, z), heat, 1e-5f);
+                if (heat > 1) plume++;
+            }
+            assertTrue(plume > 8);
+        }
+    }
+
+    @Test
     void theSamePlumeInABiggerBoxLooksTheSameNearTheNozzle() {
         float small = nozzlePressure(20), large = nozzlePressure(32);
         assertTrue(Math.abs(small - large) < 0.25f * Math.max(Math.abs(small), Math.abs(large)) + 30, small + " Pa in a small box vs " + large + " Pa in a large one");
@@ -283,6 +350,26 @@ class GasGridTest {
             xyz[n * 3] = x; xyz[n * 3 + 1] = y; xyz[n * 3 + 2] = z; each[n] = kgPerSecondEach; n++;
         }
         g.addWater(xyz, each, n);
+    }
+
+    @Test
+    void uniformSprayReadsOnlyItsPrefixAndMatchesPerCellRates() {
+        try (var packed = hotCloud(); var xyz = hotCloud()) {
+            int a = packed.index(5, 5, 6), b = packed.index(7, 5, 6);
+            int[] cells = {a, b, -1}, coords = {5, 5, 6, 7, 5, 6};
+            assertThrows(IllegalArgumentException.class, () -> packed.addUniformWater(cells, 3, 5));
+            assertThrows(IllegalArgumentException.class, () -> packed.addUniformWater(cells, 4, 5));
+            for (int count : new int[]{2, 1, 2}) {
+                packed.addUniformWater(cells, count, 5);
+                xyz.addWater(coords, new double[]{5, 5}, count);
+                packed.step(DT);
+                xyz.step(DT);
+                assertTrue(packed.steamKgPerSecond() > 0);
+                assertEquals(xyz.steamKgPerSecond(), packed.steamKgPerSecond());
+                assertEquals(xyz.totalMass(), packed.totalMass());
+                assertEquals(xyz.heat(7, 5, 6), packed.heat(7, 5, 6));
+            }
+        }
     }
 
     @Test

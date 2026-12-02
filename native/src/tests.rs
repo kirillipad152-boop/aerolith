@@ -152,6 +152,24 @@ fn vacuum_preserves_momentum_but_thrusters_still_work() {
 }
 
 #[test]
+fn interleaved_hull_panels_preserve_the_motion_of_off_center_thrusters_in_vacuum() {
+    let left = [2., -0.5, 0., 0., 0., 0., 1., 100.];
+    let right = [2., 0.5, 0., 0., 0., 1., 0., 60.];
+    let face = [0., 0., 0., 0.5, 0., 0., 1., 1.];
+    let wing = [1., 0., 0., 0., 0., 1., 0., 1.];
+    let fly = |panels: &[f64]| {
+        let mut w = World::default();
+        w.set_environment(Environment::parse(&[0.; 10]).unwrap());
+        w.add_uniform(1, &state(0., 100., 0.), &CUBE, panels).unwrap();
+        w.set_throttle(1, 0.75).unwrap();
+        run(&mut w, 1, 8)
+    };
+    let engines = fly(&[left, right].concat());
+    assert!(engines[8] > 0. && engines[9] > 0. && vec3(&engines[10..]).norm() > 0.);
+    assert_eq!(engines, fly(&[face, left, wing, right, face].concat()));
+}
+
+#[test]
 fn altitude_changes_air_density_and_radial_gravity_holds_an_orbit() {
     let earth = Environment::parse(&[1., 0., 0., 0., 100., 10., 1.225, 0., 20., 0.]).unwrap();
     near(earth.air_density_at(Vec3::new(120., 0., 0.)), 1.225 / std::f64::consts::E, 1.0e-12);
@@ -1149,6 +1167,82 @@ fn bench_rafts() {
             "BENCH {bodies:>3} bodies, {boxes:>3} boxes, {surfaces:>4} faces each: {ms:7.3} ms per tick"
         );
     }
+}
+
+/// One merged 32x1x32 hull, a panel per exposed block face and two engines lifting it.
+fn bench_powered_platform(vacuum: bool, spin: f64, ticks: usize) {
+    let mut surfaces = Vec::new();
+    for engine_x in [-8., 8.] {
+        surfaces.extend([2., engine_x, 0., 0., 0., 1., 0., 1.0e6]);
+    }
+    for i in 0..32 {
+        let x = f64::from(i) - 15.5;
+        for side in [-1., 1.] {
+            surfaces.extend([0., side * 16., 0., x, side, 0., 0., 1.]);
+            surfaces.extend([0., x, 0., side * 16., 0., 0., side, 1.]);
+            for j in 0..32 {
+                let z = f64::from(j) - 15.5;
+                surfaces.extend([0., x, side * 0.5, z, 0., side, 0., 1.]);
+            }
+        }
+    }
+    let mut w = World::default();
+    if vacuum {
+        w.set_environment(Environment::parse(&[0.; 10]).unwrap());
+    }
+    let mut s = state(0., 200., 0.);
+    s[8] = 25.;
+    s[11] = spin;
+    let hull = [0., 0., 0., 16., 0.5, 16., 480., 0.5, 0.];
+    w.add_uniform(1, &s, &hull, &surfaces).unwrap();
+    w.set_speed_limit(1, 2400.).unwrap();
+    w.set_throttle(1, 1.).unwrap();
+    w.set_controls(1, 0., spin, 0.).unwrap();
+    for _ in 0..32 {
+        w.advance(ZERO).unwrap();
+    }
+    // Linux exposes CPU nanoseconds for this thread; the wall timer works on every platform.
+    let cpu_ns = || -> Option<u64> {
+        std::fs::read_to_string("/proc/thread-self/schedstat")
+            .ok()?
+            .split_ascii_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    };
+    let cpu_start = cpu_ns();
+    let start = std::time::Instant::now();
+    for _ in 0..ticks {
+        w.advance(ZERO).unwrap();
+    }
+    let us = start.elapsed().as_secs_f64() * 1.0e6 / ticks as f64;
+    if let (Some(start), Some(end)) = (cpu_start, cpu_ns()) {
+        let cpu_us = (end - start) as f64 / (1000. * ticks as f64);
+        eprintln!("BENCH thread CPU: {cpu_us:.3} us/tick");
+    }
+    let body = &w.bodies[w.crafts[&1].handle];
+    eprintln!(
+        "BENCH powered flight vacuum={vacuum} yaw_rate={spin}: {us:.3} us/tick; state bits {:?}",
+        state_of(body, body.vels()).map(f64::to_bits)
+    );
+}
+
+#[test]
+#[ignore]
+fn bench_powered_flight_vacuum() {
+    bench_powered_platform(true, 0., 8_000);
+}
+
+#[test]
+#[ignore]
+fn bench_powered_flight_air() {
+    bench_powered_platform(false, 0., 8_000);
+}
+
+#[test]
+#[ignore]
+fn bench_powered_flight_spinning() {
+    bench_powered_platform(false, 0.3, 384);
 }
 
 fn resting_world(faces: &[f64]) -> (World, [f64; STATE_LEN]) {

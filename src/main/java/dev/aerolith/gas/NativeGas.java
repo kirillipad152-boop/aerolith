@@ -55,6 +55,7 @@ public final class NativeGas {
     static native void velocity(long handle, int x, int y, int z, float[] out);
 
     static native void addWaterBatch(long handle, int[] xyz, double[] kgPerSecond, int count);
+    static native void addUniformWater(long handle, int[] cells, int count, double kgPerCellPerSecond);
     static native double steamRate(long handle);
     static native double latentWatts(long handle);
 

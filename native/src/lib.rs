@@ -245,6 +245,8 @@ struct Craft {
     /// Sealed interior cavity boxes that displace water for buoyancy without colliding or adding interior drag.
     cavity_boxes: Vec<BoxShape>,
     surfaces: Vec<Surface>,
+    /// Indices in surface order, so powered substeps visit only the engines.
+    thrusters: Box<[usize]>,
     /// Equivalent forces at the area centroids in uniform air, for pure translation only.
     translation_surfaces: Vec<Surface>,
     shadow: Option<fluids::Shadow>,
@@ -461,11 +463,14 @@ impl World {
         let body = &mut self.bodies[handle];
         body.recompute_mass_properties_from_colliders(&self.colliders);
         let com = body.local_center_of_mass();
-        let thrust_leverage = surfaces
-            .iter()
-            .filter(|s| matches!(s.kind, SurfaceKind::Thrust))
-            .map(|s| (s.point - com).norm() * s.magnitude)
-            .sum();
+        let mut thrusters = Vec::new();
+        let mut thrust_leverage = 0.;
+        for (i, surface) in surfaces.iter().enumerate() {
+            if matches!(surface.kind, SurfaceKind::Thrust) {
+                thrusters.push(i);
+                thrust_leverage += (surface.point - com).norm() * surface.magnitude;
+            }
+        }
         let radius = boxes
             .iter()
             .chain(cavity_boxes.iter())
@@ -490,6 +495,7 @@ impl World {
             cavity_boxes,
             translation_surfaces: fluids::translation_surfaces(&surfaces, &[]),
             surfaces,
+            thrusters: thrusters.into_boxed_slice(),
             air_loads: Vec::new(),
             frozen: None,
             throttle: 0.0,

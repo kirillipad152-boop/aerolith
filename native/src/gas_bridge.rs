@@ -16,6 +16,7 @@ struct GasHolder {
     grid: GasGrid,
     i8_a: Vec<i8>,
     i8_b: Vec<i8>,
+    spray_cells: Vec<i32>,
 }
 
 impl GasHolder {
@@ -25,6 +26,7 @@ impl GasHolder {
             grid,
             i8_a: vec![0; len],
             i8_b: vec![0; len],
+            spray_cells: Vec::new(),
         }
     }
 }
@@ -78,12 +80,6 @@ fn read_bytes_into<'a>(env: &Env, array: &JByteArray<'a>, dst: &mut Vec<i8>, exp
         array.get_region(env, 0, dst)?;
     }
     Ok(())
-}
-
-#[inline]
-fn as_u8_slice(src: &[i8]) -> &[u8] {
-    // SAFETY: i8 and u8 have identical size (1 byte) and alignment (1), and all bit patterns are valid.
-    unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, src.len()) }
 }
 
 fn check_cell(grid: &GasGrid, x: jint, y: jint, z: jint) -> Result<(usize, usize, usize)> {
@@ -267,7 +263,7 @@ pub extern "system" fn Java_dev_aerolith_gas_NativeGas_setSolids<'a>(
         in_gas(handle, |h| {
             let cells = h.grid.nx * h.grid.ny * h.grid.nz;
             read_bytes_into(env, &mask, &mut h.i8_a, cells)?;
-            let changed = h.grid.set_solids(as_u8_slice(&h.i8_a))?;
+            let changed = h.grid.set_solids(&h.i8_a)?;
             Ok(changed)
         })
     })
@@ -293,7 +289,7 @@ pub extern "system" fn Java_dev_aerolith_gas_NativeGas_setSolidsMerged<'a>(
             let cells = h.grid.nx * h.grid.ny * h.grid.nz;
             read_bytes_into(env, &terrain, &mut h.i8_a, cells)?;
             read_bytes_into(env, &craft, &mut h.i8_b, cells)?;
-            h.grid.set_solids_merged(as_u8_slice(&h.i8_a), as_u8_slice(&h.i8_b), &open)
+            h.grid.set_solids_merged(&mut h.i8_a, &h.i8_b, &open)
         })
     })
     .resolve::<JavaException>()
@@ -358,7 +354,7 @@ pub extern "system" fn Java_dev_aerolith_gas_NativeGas_setRegion<'a>(
         in_gas(handle, |h| {
             let cells = h.grid.nx * h.grid.ny * h.grid.nz;
             read_bytes_into(env, &mask, &mut h.i8_a, cells)?;
-            h.grid.set_region(as_u8_slice(&h.i8_a))
+            h.grid.set_region(&h.i8_a)
         })
     })
     .resolve::<JavaException>()
@@ -640,17 +636,13 @@ pub extern "system" fn Java_dev_aerolith_gas_NativeGas_collectWallFaces<'a>(
     min_watts: jfloat,
 ) -> JDoubleArray<'a> {
     env.with_env(|env| {
-        let faces = in_gas(handle, |h| Ok(h.grid.collect_wall_faces(min_gauge, min_watts)))?;
-        let mut flat = Vec::with_capacity(faces.len() * 7);
-        for f in faces {
-            flat.push(f.cell as f64);
-            flat.push(f.nx as f64);
-            flat.push(f.ny as f64);
-            flat.push(f.nz as f64);
-            flat.push(f.gauge as f64);
-            flat.push(f.watts as f64);
-            flat.push(f.shear as f64);
-        }
+        let flat = in_gas(handle, |h| {
+            let mut flat = Vec::new();
+            h.grid.for_each_wall_face(min_gauge, min_watts, |f| flat.extend_from_slice(&[
+                f.cell as f64, f.nx as f64, f.ny as f64, f.nz as f64, f.gauge as f64, f.watts as f64, f.shear as f64,
+            ]));
+            Ok(flat)
+        })?;
         let arr = env.new_double_array(flat.len())?;
         if !flat.is_empty() {
             arr.set_region(env, 0, &flat)?;
@@ -717,6 +709,35 @@ pub extern "system" fn Java_dev_aerolith_gas_NativeGas_addWaterBatch<'a>(
             for i in 0..n {
                 let (ux, uy, uz) = check_cell(&h.grid, coords[i * 3], coords[i * 3 + 1], coords[i * 3 + 2])?;
                 h.grid.add_water(ux, uy, uz, rates[i]);
+            }
+            Ok(())
+        })
+    })
+    .resolve::<JavaException>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_aerolith_gas_NativeGas_addUniformWater<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    handle: jlong,
+    cells: JIntArray<'a>,
+    count: jint,
+    kg_per_cell: jdouble,
+) {
+    env.with_env(|env| {
+        if !(0..=8192).contains(&count) || cells.as_raw().is_null() || cells.len(env)? < count as usize {
+            return Err(Fault::Argument("invalid gas spray cell count"));
+        }
+        in_gas(handle, |h| {
+            h.spray_cells.resize(count as usize, 0);
+            cells.get_region(env, 0, &mut h.spray_cells)?;
+            let len = h.grid.nx * h.grid.ny * h.grid.nz;
+            if h.spray_cells.iter().any(|&c| c < 0 || c as usize >= len) {
+                return Err(Fault::Argument("gas spray cell out of bounds"));
+            }
+            for &c in &h.spray_cells {
+                h.grid.add_water_cell(c as usize, kg_per_cell);
             }
             Ok(())
         })

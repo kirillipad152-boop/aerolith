@@ -71,6 +71,8 @@ struct MgLevel {
     u: Vec<f32>,
     rhs: Vec<f32>,
     res: Vec<f32>,
+    // Same-color cells never read each other in a seven-point stencil.
+    sweep_cells: [Vec<u32>; 2],
 }
 
 impl MgLevel {
@@ -96,6 +98,7 @@ impl MgLevel {
             u: vec![0.0; len],
             rhs: vec![0.0; len],
             res: vec![0.0; len],
+            sweep_cells: [Vec::new(), Vec::new()],
         }
     }
 
@@ -105,6 +108,8 @@ impl MgLevel {
     }
 
     fn zero_all(&mut self) {
+        self.sweep_cells[0].clear();
+        self.sweep_cells[1].clear();
         self.diag.fill(0.0);
         self.inv_diag.fill(0.0);
         self.w0.fill(0.0);
@@ -113,6 +118,35 @@ impl MgLevel {
         self.w3.fill(0.0);
         self.w4.fill(0.0);
         self.w5.fill(0.0);
+    }
+
+    fn finish_cell(&mut self, x: usize, y: usize, z: usize) {
+        let i = self.idx(x, y, z);
+        if self.diag[i] > 0.0 {
+            self.inv_diag[i] = 1.0 / self.diag[i];
+            if self.inv_diag[i] > 0.0 {
+                self.sweep_cells[(x ^ y ^ z) & 1].push(i as u32);
+            }
+        }
+    }
+
+    fn smooth_color(&mut self, color: usize) {
+        let sy = self.px;
+        let sz = self.px * self.py;
+        for &cell in &self.sweep_cells[color] {
+            let i = cell as usize;
+            // SAFETY: finish_cell records only interior indices of this level. All fields share its padded shape.
+            unsafe {
+                let sum = self.w0.get_unchecked(i) * self.u.get_unchecked(i - 1)
+                    + self.w1.get_unchecked(i) * self.u.get_unchecked(i + 1)
+                    + self.w2.get_unchecked(i) * self.u.get_unchecked(i - sy)
+                    + self.w3.get_unchecked(i) * self.u.get_unchecked(i + sy)
+                    + self.w4.get_unchecked(i) * self.u.get_unchecked(i - sz)
+                    + self.w5.get_unchecked(i) * self.u.get_unchecked(i + sz);
+                *self.u.get_unchecked_mut(i) =
+                    (self.rhs.get_unchecked(i) + sum) * self.inv_diag.get_unchecked(i);
+            }
+        }
     }
 }
 
@@ -129,6 +163,8 @@ pub(crate) struct GasGrid {
     brick_has_fluid: Vec<u8>,
     brick_in_region: Vec<u8>,
     brick_full_region: Vec<u8>,
+    // Solid cells and their face neighbours, one bit per cell in a 4³ brick.
+    brick_wall_cells: Vec<u64>,
     brick_active: Vec<u8>,
     prev_brick_active: Vec<u8>,
     brick_warm: Vec<u8>,
@@ -177,7 +213,6 @@ pub(crate) struct GasGrid {
     latent_watts: f64,
     heat_next: Vec<f32>,
     fume_next: Vec<f32>,
-    shift_tmp: Vec<f32>,
 
     // Properties.
     sound_speed: f32,
@@ -215,7 +250,7 @@ pub(crate) struct GasGrid {
     region: Vec<u8>,
     open_air: Vec<u8>,
     open_sponge: Vec<u8>,
-    open_sponge_cells: Vec<usize>,
+    open_sponge_cells: Vec<(u32, u32)>, // cell and brick; MAX_CELLS fits both
     flood_queue: Vec<usize>,
 
     // PCG + Multigrid buffers.
@@ -227,6 +262,9 @@ pub(crate) struct GasGrid {
     cg_inv: Vec<f32>,
     cg_diag: Vec<f32>,
     cg_gas: Vec<u8>,
+    pressure_fluid_cells: usize,
+    // Active/inactive interfaces in the original per-cell face order. Only outside density changes between solves.
+    pressure_shell_faces: Vec<(u32, u32)>,
     mg_levels: Vec<MgLevel>,
     mg_dirty: bool,
     mg_solid_version: u64,
@@ -287,6 +325,7 @@ impl GasGrid {
             brick_has_fluid: vec![1; bcells],
             brick_in_region: vec![1; bcells],
             brick_full_region: vec![1; bcells],
+            brick_wall_cells: vec![0; bcells],
             brick_active: vec![0; bcells],
             prev_brick_active: vec![0; bcells],
             brick_warm: vec![0; bcells],
@@ -327,7 +366,6 @@ impl GasGrid {
             source_cells: Vec::with_capacity(64),
             heat_next: vec![0.0; cells],
             fume_next: vec![0.0; cells],
-            shift_tmp: vec![0.0; cells.max(fx_len).max(fy_len).max(fz_len)],
             sound_speed: 293.0,
             ambient_density: 1.225,
             density_floor: 1e-4,
@@ -367,6 +405,8 @@ impl GasGrid {
             cg_inv: vec![0.0; cells],
             cg_diag: vec![0.0; cells],
             cg_gas: vec![0; cells],
+            pressure_fluid_cells: 0,
+            pressure_shell_faces: Vec::new(),
             mg_levels,
             mg_dirty: true,
             mg_solid_version: 0,
@@ -475,7 +515,7 @@ impl GasGrid {
         self.far_field_seconds = s;
     }
 
-    pub fn set_solids(&mut self, mask: &[u8]) -> Result<bool> {
+    pub fn set_solids(&mut self, mask: &[i8]) -> Result<bool> {
         if mask.len() != self.solid.len() {
             return Err(Fault::Argument("mask has the wrong size"));
         }
@@ -505,8 +545,8 @@ impl GasGrid {
 
     pub fn set_solids_merged(
         &mut self,
-        terrain: &[u8],
-        craft: &[u8],
+        terrain: &mut [i8],
+        craft: &[i8],
         open_cells: &[i32],
     ) -> Result<bool> {
         if terrain.len() != self.solid.len() || craft.len() != self.solid.len() {
@@ -514,35 +554,27 @@ impl GasGrid {
         }
         let base = self.density_floor.max(self.ambient_density);
         let p_amb = self.ambient_pressure();
-        let mut changed = false;
-        for i in 0..self.solid.len() {
-            let v = u8::from((terrain[i] | craft[i]) != 0);
-            if self.solid[i] == v {
-                continue;
-            }
-            changed = true;
-            self.solid[i] = v;
-            if v != 0 {
-                self.rho[i] = base;
-                self.p[i] = p_amb;
-                self.heat[i] = 0.0;
-                self.fume[i] = 0.0;
-            }
+        for (t, &c) in terrain.iter_mut().zip(craft) {
+            *t |= c;
         }
+        let mut opened = false;
         for &cell in open_cells {
-            if cell >= 0 && (cell as usize) < self.solid.len() {
+            if cell >= 0 && (cell as usize) < terrain.len() && terrain[cell as usize] != 0 {
                 let idx = cell as usize;
-                if self.solid[idx] != 0 {
-                    changed = true;
-                    self.solid[idx] = 0;
+                // Preserve the gas reset of closing and reopening a mouth, but don't invalidate
+                // the wall geometry or the pressure hierarchy if the final mask did not change.
+                if self.solid[idx] == 0 {
+                    self.rho[idx] = base;
+                    self.p[idx] = p_amb;
+                    self.heat[idx] = 0.0;
+                    self.fume[idx] = 0.0;
                 }
+                terrain[idx] = 0;
+                opened = true;
             }
         }
-        if changed {
-            self.solid_version += 1;
-            self.scan_all_bricks = true;
-        }
-        Ok(changed)
+        self.scan_all_bricks |= opened;
+        Ok(self.set_solids(terrain)? || opened)
     }
 
     pub fn set_solid(&mut self, x: usize, y: usize, z: usize, value: bool) {
@@ -572,7 +604,7 @@ impl GasGrid {
         self.scan_all_bricks = true;
     }
 
-    pub fn set_region(&mut self, mask: &[u8]) -> Result<bool> {
+    pub fn set_region(&mut self, mask: &[i8]) -> Result<bool> {
         if mask.len() != self.region.len() {
             return Err(Fault::Argument("region mask has the wrong size"));
         }
@@ -610,20 +642,15 @@ impl GasGrid {
         let nx = self.nx;
         let ny = self.ny;
         let nz = self.nz;
-        let cells = self.rho.len();
-
-        Self::shift_cells(&mut self.rho, &mut self.shift_tmp[..cells], nx, ny, nz, dx, dy, dz, base);
-        Self::shift_cells(&mut self.heat, &mut self.shift_tmp[..cells], nx, ny, nz, dx, dy, dz, 0.0);
-        Self::shift_cells(&mut self.fume, &mut self.shift_tmp[..cells], nx, ny, nz, dx, dy, dz, 0.0);
+        shift_field(&mut self.rho, nx, ny, dx, dy, dz, base);
+        shift_field(&mut self.heat, nx, ny, dx, dy, dz, 0.0);
+        shift_field(&mut self.fume, nx, ny, dx, dy, dz, 0.0);
         for (p, &r) in self.p.iter_mut().zip(&self.rho) {
             *p = c2 * r;
         }
-        let fx_len = self.fx.len();
-        Self::shift_faces(&mut self.fx, &mut self.shift_tmp[..fx_len], nx + 1, ny, nz, dx, dy, dz);
-        let fy_len = self.fy.len();
-        Self::shift_faces(&mut self.fy, &mut self.shift_tmp[..fy_len], nx, ny + 1, nz, dx, dy, dz);
-        let fz_len = self.fz.len();
-        Self::shift_faces(&mut self.fz, &mut self.shift_tmp[..fz_len], nx, ny, nz + 1, dx, dy, dz);
+        shift_field(&mut self.fx, nx + 1, ny, dx, dy, dz, 0.0);
+        shift_field(&mut self.fy, nx, ny + 1, dx, dy, dz, 0.0);
+        shift_field(&mut self.fz, nx, ny, dx, dy, dz, 0.0);
 
         self.solid.fill(0);
         self.region.fill(1);
@@ -670,74 +697,6 @@ impl GasGrid {
                 self.tracer_z1 = 0;
             }
         }
-    }
-
-    fn shift_cells(
-        a: &mut [f32],
-        tmp: &mut [f32],
-        nx: usize,
-        ny: usize,
-        nz: usize,
-        dx: i32,
-        dy: i32,
-        dz: i32,
-        fill: f32,
-    ) {
-        for z in 0..nz {
-            let sz = z as i32 + dz;
-            for y in 0..ny {
-                let sy = y as i32 + dy;
-                let dst_row = (z * ny + y) * nx;
-                if sz < 0 || sy < 0 || sz >= nz as i32 || sy >= ny as i32 {
-                    tmp[dst_row..dst_row + nx].fill(fill);
-                    continue;
-                }
-                let src_row = (sz as usize * ny + sy as usize) * nx;
-                for x in 0..nx {
-                    let sx = x as i32 + dx;
-                    tmp[dst_row + x] = if sx < 0 || sx >= nx as i32 {
-                        fill
-                    } else {
-                        a[src_row + sx as usize]
-                    };
-                }
-            }
-        }
-        a.copy_from_slice(tmp);
-    }
-
-    fn shift_faces(
-        a: &mut [f32],
-        tmp: &mut [f32],
-        ex: usize,
-        ey: usize,
-        ez: usize,
-        dx: i32,
-        dy: i32,
-        dz: i32,
-    ) {
-        tmp.fill(0.0);
-        for z in 0..ez {
-            let sz = z as i32 + dz;
-            if sz < 0 || sz >= ez as i32 {
-                continue;
-            }
-            for y in 0..ey {
-                let sy = y as i32 + dy;
-                if sy < 0 || sy >= ey as i32 {
-                    continue;
-                }
-                let dst_row = (z * ey + y) * ex;
-                let src_row = (sz as usize * ey + sy as usize) * ex;
-                for x in 0..ex {
-                    let sx = x as i32 + dx;
-                    if sx >= 0 && sx < ex as i32 {
-                        tmp[dst_row + x] = a[src_row + sx as usize];
-                    }
-                }
-            }
-        }
-        a.copy_from_slice(tmp);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1068,6 +1027,10 @@ impl GasGrid {
     /// has heat to give (see {@code apply_water}); what it cannot evaporate is dropped.
     pub fn add_water(&mut self, x: usize, y: usize, z: usize, kg_per_s: f64) {
         let c = self.index(x, y, z);
+        self.add_water_cell(c, kg_per_s);
+    }
+
+    pub fn add_water_cell(&mut self, c: usize, kg_per_s: f64) {
         if self.solid[c] != 0 || !(kg_per_s > 0.0) || !kg_per_s.is_finite() {
             return;
         }
@@ -1202,11 +1165,18 @@ impl GasGrid {
                     let mut has_fluid = 0u8;
                     let mut in_region = 0u8;
                     let mut full_region = 1u8;
+                    let mut wall_cells = 0u64;
                     for z in z0..z1 {
                         for y in y0..y1 {
                             let row = (z * ny + y) * nx;
                             for x in x0..x1 {
                                 let c = row + x;
+                                if self.fluid_mask[c] != 63
+                                    && (self.solid[c] != 0 || self.solid_neighbours(x, y, z, c) != 0)
+                                {
+                                    let local = ((z - z0) * BRICK + (y - y0)) * BRICK + (x - x0);
+                                    wall_cells |= 1 << local;
+                                }
                                 if self.region[c] != 0 {
                                     in_region = 1;
                                     if self.solid[c] == 0 {
@@ -1221,6 +1191,7 @@ impl GasGrid {
                     let b = self.brick_idx(bx, by, bz);
                     self.brick_in_region[b] = in_region;
                     self.brick_full_region[b] = full_region;
+                    self.brick_wall_cells[b] = wall_cells;
                     self.brick_has_fluid[b] = has_fluid;
                 }
             }
@@ -1337,7 +1308,8 @@ impl GasGrid {
                         || (self.solid[c + sz] == 0 && self.region[c + sz] == 0);
                     if outer_exit {
                         self.open_sponge[c] = 2;
-                        self.open_sponge_cells.push(c);
+                        let brick = self.brick_of(x, y, z);
+                        self.open_sponge_cells.push((c as u32, brick as u32));
                     }
                 }
             }
@@ -1346,12 +1318,13 @@ impl GasGrid {
         // Layer 1: one open cell inward from Layer 2 to damp outgoing waves smoothly without sealed-room leakage.
         let layer2_count = self.open_sponge_cells.len();
         for idx in 0..layer2_count {
-            let c = self.open_sponge_cells[idx];
+            let c = self.open_sponge_cells[idx].0 as usize;
             let m = self.fluid_mask[c];
             let mut try_push = |nb: usize| {
                 if self.open_air[nb] != 0 && self.open_sponge[nb] == 0 {
                     self.open_sponge[nb] = 1;
-                    self.open_sponge_cells.push(nb);
+                    let brick = self.brick_of(nb % nx, (nb / nx) % ny, nb / sz);
+                    self.open_sponge_cells.push((nb as u32, brick as u32));
                 }
             };
             if (m & 1) != 0 { try_push(c - 1); }
@@ -1363,43 +1336,36 @@ impl GasGrid {
         }
     }
 
+    // Bits in wall output order: +x, -x, +y, -y, +z, -z. Region exits are not walls.
+    #[inline]
+    fn solid_neighbours(&self, x: usize, y: usize, z: usize, c: usize) -> u8 {
+        let nx = self.nx;
+        let sz = nx * self.ny;
+        u8::from(x + 1 < nx && self.solid[c + 1] != 0)
+            | (u8::from(x > 0 && self.solid[c - 1] != 0) << 1)
+            | (u8::from(y + 1 < self.ny && self.solid[c + nx] != 0) << 2)
+            | (u8::from(y > 0 && self.solid[c - nx] != 0) << 3)
+            | (u8::from(z + 1 < self.nz && self.solid[c + sz] != 0) << 4)
+            | (u8::from(z > 0 && self.solid[c - sz] != 0) << 5)
+    }
+
     fn zero_wall_faces_in_active_bricks(&mut self) {
         let nx = self.nx;
         let ny = self.ny;
-        let nz = self.nz;
-        let sy = nx;
-        let sz = nx * ny;
         for &b in &self.active_bricks {
-            let (bx, by, bz) = self.brick_coords(b);
-            let x0 = bx * BRICK;
-            let x1 = nx.min(x0 + BRICK);
-            let y0 = by * BRICK;
-            let y1 = ny.min(y0 + BRICK);
-            let z0 = bz * BRICK;
-            let z1 = nz.min(z0 + BRICK);
-            for z in z0..z1 {
-                for y in y0..y1 {
-                    let row = (z * ny + y) * nx;
-                    let frow = (z * ny + y) * (nx + 1);
-                    for x in x0..x1 {
-                        let c = row + x;
-                        if self.solid[c] != 0 {
-                            self.fx[frow + x] = 0.0;
-                            self.fx[frow + x + 1] = 0.0;
-                            self.fy[(z * (ny + 1) + y) * nx + x] = 0.0;
-                            self.fy[(z * (ny + 1) + y + 1) * nx + x] = 0.0;
-                            self.fz[c] = 0.0;
-                            self.fz[c + sz] = 0.0;
-                        } else {
-                            if x > 0 && self.solid[c - 1] != 0 { self.fx[frow + x] = 0.0; }
-                            if x + 1 < nx && self.solid[c + 1] != 0 { self.fx[frow + x + 1] = 0.0; }
-                            if y > 0 && self.solid[c - sy] != 0 { self.fy[(z * (ny + 1) + y) * nx + x] = 0.0; }
-                            if y + 1 < ny && self.solid[c + sy] != 0 { self.fy[(z * (ny + 1) + y + 1) * nx + x] = 0.0; }
-                            if z > 0 && self.solid[c - sz] != 0 { self.fz[c] = 0.0; }
-                            if z + 1 < nz && self.solid[c + sz] != 0 { self.fz[c + sz] = 0.0; }
-                        }
-                    }
-                }
+            let bits = self.brick_wall_cells[b];
+            if bits == 0 { continue; }
+            for (x, y, z) in marked_cells(self.brick_coords(b), bits) {
+                let c = (z * ny + y) * nx + x;
+                let xf = (z * ny + y) * (nx + 1) + x;
+                let yf = (z * (ny + 1) + y) * nx + x;
+                let m = if self.solid[c] != 0 { 63 } else { self.solid_neighbours(x, y, z, c) };
+                if m & 1 != 0 { self.fx[xf + 1] = 0.0; }
+                if m & 2 != 0 { self.fx[xf] = 0.0; }
+                if m & 4 != 0 { self.fy[yf + nx] = 0.0; }
+                if m & 8 != 0 { self.fy[yf] = 0.0; }
+                if m & 16 != 0 { self.fz[c + nx * ny] = 0.0; }
+                if m & 32 != 0 { self.fz[c] = 0.0; }
             }
         }
     }
@@ -1485,6 +1451,11 @@ impl GasGrid {
             let sy = (c / nx) % ny;
             let sz = c / (nx * ny);
             self.mark_brick_halo(sx >> 2, sy >> 2, sz >> 2);
+        }
+
+        // The layout is a function of this mask alone. A full scan also covers a reset or window shift.
+        if !scan_all && self.brick_active == self.prev_brick_active {
+            return;
         }
 
         // Zero scratch fields on bricks that were active last step and became inactive now,
@@ -1983,13 +1954,11 @@ impl GasGrid {
             if zs >= ze {
                 return;
             }
-            let zf = z as f32;
             let bz = z >> 2;
             for &span in &self.active_spans[zs..ze] {
                 let y = span.y;
                 let x0 = span.x0;
                 let x1 = span.x1;
-                let yf = y as f32;
                 let row = (z * ny + y) * nx;
                 let frow = (z * ny + y) * (nx + 1);
                 let pfrow = y * (nx + 1);
@@ -2000,64 +1969,29 @@ impl GasGrid {
                 let by = y >> 2;
 
                 // X faces: x0+1..x1 are strictly interior active faces
-                for x in (x0 + 1)..x1 {
-                    let c = row + x;
-                    let v = 0.5 * (self.cv[c - 1] + self.cv[c]);
-                    let w = 0.5 * (self.cw[c - 1] + self.cw[c]);
-                    gx_p[pfrow + x] = sample_slice(
-                        &self.fx,
-                        nx + 1,
-                        ny,
-                        max_fx_x,
-                        max_fx_y,
-                        max_fx_z,
-                        x as f32 - clamp_f32(self.ux[frow + x] * s, -MAX_TRACE, MAX_TRACE),
-                        yf - clamp_f32(v * s, -MAX_TRACE, MAX_TRACE),
-                        zf - clamp_f32(w * s, -MAX_TRACE, MAX_TRACE),
-                    );
-                }
+                let first = x0 + 1;
+                advect_face_row::<0>(
+                    &mut gx_p[pfrow + first..pfrow + x1], &self.fx, nx + 1, ny,
+                    [max_fx_x, max_fx_y, max_fx_z], [first, y, z], s,
+                    &self.ux[frow + first..frow + x1], &self.cv, &self.cw, row + first, 1,
+                );
 
                 // Y faces: row y (only interior faces where y-1 is also active)
                 if y > 0 {
+                    let mut y_faces = |lo, hi| advect_face_row::<1>(
+                        &mut gy_p[pyrow + lo..pyrow + hi], &self.fy, nx, ny + 1,
+                        [max_fy_x, max_fy_y, max_fy_z], [lo, y, z], s,
+                        &self.uy[yrow + lo..yrow + hi], &self.cu, &self.cw, row + lo, sy,
+                    );
                     if (y & 3) != 0 {
-                        for x in x0..x1 {
-                            let c = row + x;
-                            let u = 0.5 * (self.cu[c - sy] + self.cu[c]);
-                            let w = 0.5 * (self.cw[c - sy] + self.cw[c]);
-                            gy_p[pyrow + x] = sample_slice(
-                                &self.fy,
-                                nx,
-                                ny + 1,
-                                max_fy_x,
-                                max_fy_y,
-                                max_fy_z,
-                                x as f32 - clamp_f32(u * s, -MAX_TRACE, MAX_TRACE),
-                                yf - clamp_f32(self.uy[yrow + x] * s, -MAX_TRACE, MAX_TRACE),
-                                zf - clamp_f32(w * s, -MAX_TRACE, MAX_TRACE),
-                            );
-                        }
+                        y_faces(x0, x1);
                     } else {
                         let below_brow = (bz * bny + (by - 1)) * bnx;
                         for bx in bx_start..bx_end {
                             if self.brick_active[below_brow + bx] != 0 {
                                 let fx0 = bx * BRICK;
                                 let fx1 = nx.min(fx0 + BRICK);
-                                for x in fx0..fx1 {
-                                    let c = row + x;
-                                    let u = 0.5 * (self.cu[c - sy] + self.cu[c]);
-                                    let w = 0.5 * (self.cw[c - sy] + self.cw[c]);
-                                    gy_p[pyrow + x] = sample_slice(
-                                        &self.fy,
-                                        nx,
-                                        ny + 1,
-                                        max_fy_x,
-                                        max_fy_y,
-                                        max_fy_z,
-                                        x as f32 - clamp_f32(u * s, -MAX_TRACE, MAX_TRACE),
-                                        yf - clamp_f32(self.uy[yrow + x] * s, -MAX_TRACE, MAX_TRACE),
-                                        zf - clamp_f32(w * s, -MAX_TRACE, MAX_TRACE),
-                                    );
-                                }
+                                y_faces(fx0, fx1);
                             }
                         }
                     }
@@ -2065,45 +1999,20 @@ impl GasGrid {
 
                 // Z faces: plane z (only interior faces where z-1 is also active)
                 if z > 0 {
+                    let mut z_faces = |lo, hi| advect_face_row::<2>(
+                        &mut gz_p[pyrow + lo..pyrow + hi], &self.fz, nx, ny,
+                        [max_fz_x, max_fz_y, max_fz_z], [lo, y, z], s,
+                        &self.uz[row + lo..row + hi], &self.cu, &self.cv, row + lo, sz,
+                    );
                     if (z & 3) != 0 {
-                        for x in x0..x1 {
-                            let c = row + x;
-                            let u = 0.5 * (self.cu[c - sz] + self.cu[c]);
-                            let v = 0.5 * (self.cv[c - sz] + self.cv[c]);
-                            gz_p[pyrow + x] = sample_slice(
-                                &self.fz,
-                                nx,
-                                ny,
-                                max_fz_x,
-                                max_fz_y,
-                                max_fz_z,
-                                x as f32 - clamp_f32(u * s, -MAX_TRACE, MAX_TRACE),
-                                yf - clamp_f32(v * s, -MAX_TRACE, MAX_TRACE),
-                                zf - clamp_f32(self.uz[c] * s, -MAX_TRACE, MAX_TRACE),
-                            );
-                        }
+                        z_faces(x0, x1);
                     } else {
                         let back_brow = ((bz - 1) * bny + by) * bnx;
                         for bx in bx_start..bx_end {
                             if self.brick_active[back_brow + bx] != 0 {
                                 let fx0 = bx * BRICK;
                                 let fx1 = nx.min(fx0 + BRICK);
-                                for x in fx0..fx1 {
-                                    let c = row + x;
-                                    let u = 0.5 * (self.cu[c - sz] + self.cu[c]);
-                                    let v = 0.5 * (self.cv[c - sz] + self.cv[c]);
-                                    gz_p[pyrow + x] = sample_slice(
-                                        &self.fz,
-                                        nx,
-                                        ny,
-                                        max_fz_x,
-                                        max_fz_y,
-                                        max_fz_z,
-                                        x as f32 - clamp_f32(u * s, -MAX_TRACE, MAX_TRACE),
-                                        yf - clamp_f32(v * s, -MAX_TRACE, MAX_TRACE),
-                                        zf - clamp_f32(self.uz[c] * s, -MAX_TRACE, MAX_TRACE),
-                                    );
-                                }
+                                z_faces(fx0, fx1);
                             }
                         }
                     }
@@ -2212,19 +2121,14 @@ impl GasGrid {
             / self.h
     }
 
-    fn solve_pressure(&mut self, dt: f32) {
+    fn build_pressure_matrix(&mut self, base: f32, k: f32) {
         let nx = self.nx;
         let ny = self.ny;
         let nz = self.nz;
         let sy = nx;
         let sz = nx * ny;
 
-        let c2 = self.sound_speed * self.sound_speed;
-        let k = dt * dt / (self.h * self.h);
-        let p_ambient = self.ambient_pressure();
-        let rho_ambient = p_ambient / c2;
-        let base = 1.0 / c2;
-
+        self.pressure_shell_faces.clear();
         let mut fluid: usize = 0;
         for idx in 0..self.active_bricks.len() {
             let b = self.active_bricks[idx];
@@ -2265,16 +2169,12 @@ impl GasGrid {
                     for x in x0..x1 {
                         let c = row + x;
                         if self.solid[c] != 0 || self.region[c] == 0 {
-                            self.rhs[c] = 0.0;
                             self.cg_diag[c] = 1.0;
                             self.cg_inv[c] = 0.0;
                             self.cg_gas[c] = 0;
-                            self.cg_q[c] = 0.0;
                             continue;
                         }
                         fluid += 1;
-                        let mut rhs_val =
-                            (self.rho[c] - rho_ambient) - dt * self.divergence(c, x, y, z) + dt * self.source[c];
                         let (diag, mask) = if interior_brick {
                             let m = self.fluid_mask[c];
                             (base + k * m.count_ones() as f32, m)
@@ -2294,7 +2194,7 @@ impl GasGrid {
                                         m |= 1;
                                     } else {
                                         d_sum += 2.0 * k;
-                                        rhs_val += 2.0 * k * (c2 * self.rho[c - 1] - p_ambient);
+                                        self.pressure_shell_faces.push((c as u32, (c - 1) as u32));
                                     }
                                 }
                             }
@@ -2311,7 +2211,7 @@ impl GasGrid {
                                         m |= 2;
                                     } else {
                                         d_sum += 2.0 * k;
-                                        rhs_val += 2.0 * k * (c2 * self.rho[c + 1] - p_ambient);
+                                        self.pressure_shell_faces.push((c as u32, (c + 1) as u32));
                                     }
                                 }
                             }
@@ -2328,7 +2228,7 @@ impl GasGrid {
                                         m |= 4;
                                     } else {
                                         d_sum += 2.0 * k;
-                                        rhs_val += 2.0 * k * (c2 * self.rho[c - sy] - p_ambient);
+                                        self.pressure_shell_faces.push((c as u32, (c - sy) as u32));
                                     }
                                 }
                             }
@@ -2345,7 +2245,7 @@ impl GasGrid {
                                         m |= 8;
                                     } else {
                                         d_sum += 2.0 * k;
-                                        rhs_val += 2.0 * k * (c2 * self.rho[c + sy] - p_ambient);
+                                        self.pressure_shell_faces.push((c as u32, (c + sy) as u32));
                                     }
                                 }
                             }
@@ -2362,7 +2262,7 @@ impl GasGrid {
                                         m |= 16;
                                     } else {
                                         d_sum += 2.0 * k;
-                                        rhs_val += 2.0 * k * (c2 * self.rho[c - sz] - p_ambient);
+                                        self.pressure_shell_faces.push((c as u32, (c - sz) as u32));
                                     }
                                 }
                             }
@@ -2379,7 +2279,7 @@ impl GasGrid {
                                         m |= 32;
                                     } else {
                                         d_sum += 2.0 * k;
-                                        rhs_val += 2.0 * k * (c2 * self.rho[c + sz] - p_ambient);
+                                        self.pressure_shell_faces.push((c as u32, (c + sz) as u32));
                                     }
                                 }
                             }
@@ -2388,23 +2288,50 @@ impl GasGrid {
                         self.cg_diag[c] = diag;
                         self.cg_inv[c] = 1.0 / diag;
                         self.cg_gas[c] = mask;
-                        self.rhs[c] = rhs_val;
-                        self.cg_q[c] = self.p[c] - p_ambient;
                     }
                 }
             }
         }
 
+        self.pressure_fluid_cells = fluid;
+    }
+
+    fn solve_pressure(&mut self, dt: f32) {
+        let nx = self.nx;
+        let ny = self.ny;
+        let c2 = self.sound_speed * self.sound_speed;
+        let k = dt * dt / (self.h * self.h);
+        let p_ambient = self.ambient_pressure();
+        let rho_ambient = p_ambient / c2;
+        let base = 1.0 / c2;
         let use_mg = self.active_bricks.len() >= 8 && self.mg_levels.len() >= 2;
-        if use_mg
-            && (self.mg_dirty
-                || self.mg_solid_version != self.solid_version
-                || self.mg_k_bits != k.to_bits())
-        {
-            self.build_mg_hierarchy_sparse(k);
+        // A change in the active brick set also dirties the matrix, including transitions into multigrid.
+        if self.mg_dirty || self.mg_solid_version != self.solid_version || self.mg_k_bits != k.to_bits() {
+            self.build_pressure_matrix(base, k);
+            if use_mg {
+                self.build_mg_hierarchy_sparse(k);
+            }
             self.mg_dirty = false;
             self.mg_solid_version = self.solid_version;
             self.mg_k_bits = k.to_bits();
+        }
+        let fluid = self.pressure_fluid_cells;
+        for &span in &self.active_spans {
+            let row = (span.z * ny + span.y) * nx;
+            for x in span.x0..span.x1 {
+                let c = row + x;
+                if self.solid[c] != 0 || self.region[c] == 0 {
+                    self.rhs[c] = 0.0;
+                    self.cg_q[c] = 0.0;
+                } else {
+                    self.rhs[c] = (self.rho[c] - rho_ambient) - dt * self.divergence(c, x, span.y, span.z)
+                        + dt * self.source[c];
+                    self.cg_q[c] = self.p[c] - p_ambient;
+                }
+            }
+        }
+        for &(c, outside) in &self.pressure_shell_faces {
+            self.rhs[c as usize] += 2.0 * k * (c2 * self.rho[outside as usize] - p_ambient);
         }
 
         // r = b - A q
@@ -2479,9 +2406,9 @@ impl GasGrid {
             rz = rz_new;
             for &span in &self.active_spans {
                 let row = (span.z * ny + span.y) * nx;
-                for x in span.x0..span.x1 {
-                    let c = row + x;
-                    self.cg_d[c] = self.cg_z[c] + beta * self.cg_d[c];
+                let cells = row + span.x0..row + span.x1;
+                for (d, &z) in self.cg_d[cells.clone()].iter_mut().zip(&self.cg_z[cells]) {
+                    *d = z + beta * *d;
                 }
             }
         }
@@ -2523,7 +2450,9 @@ impl GasGrid {
         self.apply_open_sponge(dt, c2);
     }
 
-    fn apply_a_bricks(&self, src: &[f32], dst: &mut [f32], k: f32) {
+    fn apply_a_bricks_z_to_a(&mut self, k: f32) {
+        let src = &self.cg_z;
+        let dst = &mut self.cg_a;
         let nx = self.nx;
         let ny = self.ny;
         let nz = self.nz;
@@ -2631,8 +2560,9 @@ impl GasGrid {
             let mut sum = 0.0_f64;
             for &span in spans {
                 let row = span.y * nx;
-                for x in span.x0..span.x1 {
-                    sum += d_plane[row + x] as f64 * dst_p[row + x] as f64;
+                let cells = row + span.x0..row + span.x1;
+                for (&d, &a) in d_plane[cells.clone()].iter().zip(&dst_p[cells]) {
+                    sum += d as f64 * a as f64;
                 }
             }
             sum
@@ -2660,25 +2590,30 @@ impl GasGrid {
         let sz = nx * ny;
         let cells = sz * nz;
 
-        let plane_fn = |z: usize, q_p: &mut [f32], r_p: &mut [f32]| -> f64 {
+        let plane_fn = |z: usize, q_p: &mut [f32], r_p: &mut [f32], mut sum: f64| -> f64 {
             let (zs, ze) = self.z_span_range[z];
             if zs >= ze {
-                return 0.0;
+                return sum;
             }
             let d_p = &self.cg_d[z * sz..(z + 1) * sz];
             let a_p = &self.cg_a[z * sz..(z + 1) * sz];
             let inv_p = &self.cg_inv[z * sz..(z + 1) * sz];
-            let mut sum = 0.0_f64;
             for &span in &self.active_spans[zs..ze] {
                 let row = span.y * nx;
-                for x in span.x0..span.x1 {
-                    let c = row + x;
-                    let inv_c = inv_p[c];
-                    let mask = if inv_c > 0.0 { 1.0_f32 } else { 0.0_f32 };
-                    q_p[c] += alpha * d_p[c] * mask;
-                    let rn = (r_p[c] - alpha * a_p[c]) * mask;
-                    r_p[c] = rn;
-                    sum += rn as f64 * (rn as f64 * inv_c as f64);
+                let cells = row + span.x0..row + span.x1;
+                let q = &mut q_p[cells.clone()];
+                let r = &mut r_p[cells.clone()];
+                let d = &d_p[cells.clone()];
+                let a = &a_p[cells.clone()];
+                let inv = &inv_p[cells];
+                // Update independent f32 cells before accumulating in the original f64 order.
+                for i in 0..q.len() {
+                    let mask = if inv[i] > 0.0 { 1.0_f32 } else { 0.0_f32 };
+                    q[i] += alpha * d[i] * mask;
+                    r[i] = (r[i] - alpha * a[i]) * mask;
+                }
+                for (&r, &inv) in r.iter().zip(inv) {
+                    sum += r as f64 * (r as f64 * inv as f64);
                 }
             }
             sum
@@ -2689,29 +2624,13 @@ impl GasGrid {
                 .par_chunks_mut(sz)
                 .zip(self.cg_r[..cells].par_chunks_mut(sz))
                 .enumerate()
-                .map(|(z, (q_p, r_p))| plane_fn(z, q_p, r_p))
+                .map(|(z, (q_p, r_p))| plane_fn(z, q_p, r_p, 0.0))
                 .sum()
         } else {
             let mut sum = 0.0_f64;
-            let (zs_q, zs_r) = (&mut self.cg_q, &mut self.cg_r);
             for z in self.z0..self.z1 {
-                let (zs, ze) = self.z_span_range[z];
-                if zs >= ze {
-                    continue;
-                }
-                let off = z * sz;
-                for &span in &self.active_spans[zs..ze] {
-                    let row = off + span.y * nx;
-                    for x in span.x0..span.x1 {
-                        let c = row + x;
-                        let inv_c = self.cg_inv[c];
-                        let mask = if inv_c > 0.0 { 1.0_f32 } else { 0.0_f32 };
-                        zs_q[c] += alpha * self.cg_d[c] * mask;
-                        let rn = (zs_r[c] - alpha * self.cg_a[c]) * mask;
-                        zs_r[c] = rn;
-                        sum += rn as f64 * (rn as f64 * inv_c as f64);
-                    }
-                }
+                let plane = z * sz..(z + 1) * sz;
+                sum = plane_fn(z, &mut self.cg_q[plane.clone()], &mut self.cg_r[plane], sum);
             }
             sum
         }
@@ -2785,11 +2704,7 @@ impl GasGrid {
                 for cz in cz0..cz1 {
                     for cy in cy0..cy1 {
                         for cx in cx0..cx1 {
-                            let ci = lvl0.idx(cx, cy, cz);
-                            let d = lvl0.diag[ci];
-                            if d > 0.0 {
-                                lvl0.inv_diag[ci] = 1.0 / d;
-                            }
+                            lvl0.finish_cell(cx, cy, cz);
                         }
                     }
                 }
@@ -2851,7 +2766,7 @@ impl GasGrid {
                         }
                     }
                     coarse.diag[ci] = d_sum;
-                    coarse.inv_diag[ci] = if d_sum > 0.0 { 1.0 / d_sum } else { 0.0 };
+                    coarse.finish_cell(bx, by, bz);
                 }
             } else {
                 for gz in 0..fine.lz {
@@ -2894,9 +2809,12 @@ impl GasGrid {
                         }
                     }
                 }
-                for i in 0..coarse.diag.len() {
-                    let d = coarse.diag[i];
-                    coarse.inv_diag[i] = if d > 0.0 { 1.0 / d } else { 0.0 };
+                for z in 0..coarse.lz {
+                    for y in 0..coarse.ly {
+                        for x in 0..coarse.lx {
+                            coarse.finish_cell(x, y, z);
+                        }
+                    }
                 }
             }
         }
@@ -2906,40 +2824,29 @@ impl GasGrid {
         let nx = self.nx;
         let ny = self.ny;
         let nz = self.nz;
-        let sy = nx;
         let sz = nx * ny;
 
         let use_par = self.cells_last_step >= PARALLEL_CELLS && crate::WORKERS.is_some();
 
-        // Pre-smooth from zero initial guess: u1 = omega * D^-1 * r, and zero mg_levels[0].rhs on active bricks.
+        // Pre-smooth from zero initial guess: u1 = omega * D^-1 * r.
+        let presmooth = |z: usize, z_plane: &mut [f32]| {
+            let (start, end) = self.z_span_range[z];
+            for &span in &self.active_spans[start..end] {
+                let row = span.y * nx;
+                let cells = z * sz + row + span.x0..z * sz + row + span.x1;
+                let r = &self.cg_r[cells.clone()];
+                let inv = &self.cg_inv[cells];
+                let out = &mut z_plane[row + span.x0..row + span.x1];
+                for i in 0..out.len() {
+                    out[i] = JACOBI_OMEGA * r[i] * inv[i];
+                }
+            }
+        };
         if use_par {
-            let cells = sz * nz;
-            let cg_r = &self.cg_r;
-            let cg_inv = &self.cg_inv;
-            let z_ranges = &self.z_span_range;
-            let spans = &self.active_spans;
-            self.cg_z[..cells].par_chunks_mut(sz).enumerate().for_each(|(z, z_p)| {
-                let (zs, ze) = z_ranges[z];
-                if zs >= ze {
-                    return;
-                }
-                let off = z * sz;
-                for &span in &spans[zs..ze] {
-                    let p_row = span.y * nx;
-                    let row = off + p_row;
-                    for x in span.x0..span.x1 {
-                        let c = row + x;
-                        z_p[p_row + x] = JACOBI_OMEGA * cg_r[c] * cg_inv[c];
-                    }
-                }
-            });
+            self.cg_z.par_chunks_mut(sz).enumerate().for_each(|(z, out)| presmooth(z, out));
         } else {
-            for &span in &self.active_spans {
-                let row = (span.z * ny + span.y) * nx;
-                for x in span.x0..span.x1 {
-                    let c = row + x;
-                    self.cg_z[c] = JACOBI_OMEGA * self.cg_r[c] * self.cg_inv[c];
-                }
+            for z in self.z0..self.z1 {
+                presmooth(z, &mut self.cg_z[z * sz..(z + 1) * sz]);
             }
         }
         {
@@ -2951,14 +2858,13 @@ impl GasGrid {
         }
 
         // Compute residual (r - A u1) and restrict into mg_levels[0].rhs over active_spans.
+        self.apply_a_bricks_z_to_a(k);
         {
             let lvl0 = &mut self.mg_levels[0];
             let plane0 = lvl0.px * lvl0.py;
-            let cg_z = &self.cg_z;
             let cg_r = &self.cg_r;
-            let cg_diag = &self.cg_diag;
+            let cg_a = &self.cg_a;
             let cg_inv = &self.cg_inv;
-            let cg_gas = &self.cg_gas;
             let z_ranges = &self.z_span_range;
             let spans = &self.active_spans;
             let lvl0_px = lvl0.px;
@@ -2981,41 +2887,30 @@ impl GasGrid {
                             for x in span.x0..span.x1 {
                                 let c = row + x;
                                 if cg_inv[c] == 0.0 { continue; }
-                                let au = masked_at(cg_z, cg_diag, cg_gas, c, k, sy, sz);
-                                rhs_plane[base_ci + (x >> 1)] += cg_r[c] - au;
+                                rhs_plane[base_ci + (x >> 1)] += cg_r[c] - cg_a[c];
                             }
                             continue;
                         }
+                        // Edge contributions precede the interior on these rows; preserve that f32 sum order.
                         let mut xa = span.x0;
                         let mut xb = span.x1;
                         if xa == 0 {
                             if cg_inv[row] > 0.0 {
-                                let au = masked_at(cg_z, cg_diag, cg_gas, row, k, sy, sz);
-                                rhs_plane[base_ci] += cg_r[row] - au;
+                                rhs_plane[base_ci] += cg_r[row] - cg_a[row];
                             }
                             xa = 1;
                         }
                         if xb == nx {
                             let c = row + nx - 1;
                             if cg_inv[c] > 0.0 {
-                                let au = masked_at(cg_z, cg_diag, cg_gas, c, k, sy, sz);
-                                rhs_plane[base_ci + ((nx - 1) >> 1)] += cg_r[c] - au;
+                                rhs_plane[base_ci + ((nx - 1) >> 1)] += cg_r[c] - cg_a[c];
                             }
                             xb = nx - 1;
                         }
                         for x in xa..xb {
                             let c = row + x;
                             if cg_inv[c] == 0.0 { continue; }
-                            let au = unsafe {
-                                *cg_diag.get_unchecked(c) * *cg_z.get_unchecked(c)
-                                    - k * (*cg_z.get_unchecked(c - 1)
-                                        + *cg_z.get_unchecked(c + 1)
-                                        + *cg_z.get_unchecked(c - sy)
-                                        + *cg_z.get_unchecked(c + sy)
-                                        + *cg_z.get_unchecked(c - sz)
-                                        + *cg_z.get_unchecked(c + sz))
-                            };
-                            rhs_plane[base_ci + (x >> 1)] += cg_r[c] - au;
+                            rhs_plane[base_ci + (x >> 1)] += cg_r[c] - cg_a[c];
                         }
                     }
                 }
@@ -3041,8 +2936,8 @@ impl GasGrid {
             let lvl0 = &mut left[0];
             let lvl1 = &mut right[0];
             rbgs_lvl0_zero_start(lvl0, &self.lvl0_spans);
-            rbgs_lvl0_pass(lvl0, 0, &self.lvl0_spans);
-            rbgs_lvl0_pass(lvl0, 1, &self.lvl0_spans);
+            lvl0.smooth_color(0);
+            lvl0.smooth_color(1);
             lvl1.rhs.fill(0.0);
             let sy0 = lvl0.px;
             let sz0 = lvl0.px * lvl0.py;
@@ -3072,8 +2967,8 @@ impl GasGrid {
             {
                 let lvl = &mut self.mg_levels[l];
                 rbgs_coarse_zero_start(lvl);
-                rbgs_coarse_pass(lvl, 0);
-                rbgs_coarse_pass(lvl, 1);
+                lvl.smooth_color(0);
+                lvl.smooth_color(1);
                 compute_coarse_res(lvl);
             }
             let (left, right) = self.mg_levels.split_at_mut(l + 1);
@@ -3101,8 +2996,8 @@ impl GasGrid {
             let last = &mut self.mg_levels[depth - 1];
             rbgs_coarse_zero_start(last);
             for _ in 0..8 {
-                rbgs_coarse_pass(last, 0);
-                rbgs_coarse_pass(last, 1);
+                last.smooth_color(0);
+                last.smooth_color(1);
             }
         }
 
@@ -3126,10 +3021,10 @@ impl GasGrid {
                 }
             }
             let lvl = &mut self.mg_levels[l];
-            rbgs_coarse_pass(lvl, 1);
-            rbgs_coarse_pass(lvl, 0);
-            rbgs_coarse_pass(lvl, 1);
-            rbgs_coarse_pass(lvl, 0);
+            lvl.smooth_color(1);
+            lvl.smooth_color(0);
+            lvl.smooth_color(1);
+            lvl.smooth_color(0);
         }
 
         // Prolongate Level 1 -> Level 0 (sparse over lvl0_spans) + post-smooth Level 0
@@ -3149,10 +3044,10 @@ impl GasGrid {
                     }
                 }
             }
-            rbgs_lvl0_pass(lvl0, 1, &self.lvl0_spans);
-            rbgs_lvl0_pass(lvl0, 0, &self.lvl0_spans);
-            rbgs_lvl0_pass(lvl0, 1, &self.lvl0_spans);
-            rbgs_lvl0_pass(lvl0, 0, &self.lvl0_spans);
+            lvl0.smooth_color(1);
+            lvl0.smooth_color(0);
+            lvl0.smooth_color(1);
+            lvl0.smooth_color(0);
         }
 
         // Prolongate Level 0 -> fine grid (sparse over active_spans)
@@ -3198,51 +3093,31 @@ impl GasGrid {
         }
 
         // Post-smooth fine grid over active_spans + accumulate r·z
-        {
-            let mut tmp_a = std::mem::take(&mut self.cg_a);
-            self.apply_a_bricks(&self.cg_z, &mut tmp_a, k);
-            self.cg_a = tmp_a;
-        }
+        self.apply_a_bricks_z_to_a(k);
+        let postsmooth = |z: usize, z_plane: &mut [f32], mut rz: f64| {
+            let (start, end) = self.z_span_range[z];
+            for &span in &self.active_spans[start..end] {
+                let row = span.y * nx;
+                let cells = z * sz + row + span.x0..z * sz + row + span.x1;
+                let inv = &self.cg_inv[cells.clone()];
+                let r = &self.cg_r[cells.clone()];
+                let a = &self.cg_a[cells];
+                let out = &mut z_plane[row + span.x0..row + span.x1];
+                for i in 0..out.len() {
+                    out[i] += JACOBI_OMEGA * inv[i] * (r[i] - a[i]);
+                }
+                for (&r, &z) in r.iter().zip(out.iter()) {
+                    rz += r as f64 * z as f64;
+                }
+            }
+            rz
+        };
         if use_par {
-            let cg_inv = &self.cg_inv;
-            let cg_r = &self.cg_r;
-            let cg_a = &self.cg_a;
-            let z_ranges = &self.z_span_range;
-            let spans = &self.active_spans;
-            let cells = sz * nz;
-            self.cg_z[..cells]
-                .par_chunks_mut(sz)
-                .enumerate()
-                .map(|(z, z_p)| {
-                    let (zs, ze) = z_ranges[z];
-                    if zs >= ze {
-                        return 0.0_f64;
-                    }
-                    let off = z * sz;
-                    let mut sum = 0.0_f64;
-                    for &span in &spans[zs..ze] {
-                        let p_row = span.y * nx;
-                        let row = off + p_row;
-                        for x in span.x0..span.x1 {
-                            let c = row + x;
-                            let zn = z_p[p_row + x] + JACOBI_OMEGA * cg_inv[c] * (cg_r[c] - cg_a[c]);
-                            z_p[p_row + x] = zn;
-                            sum += cg_r[c] as f64 * zn as f64;
-                        }
-                    }
-                    sum
-                })
-                .sum()
+            self.cg_z.par_chunks_mut(sz).enumerate().map(|(z, out)| postsmooth(z, out, 0.0)).sum()
         } else {
             let mut rz = 0.0_f64;
-            for &span in &self.active_spans {
-                let row = (span.z * ny + span.y) * nx;
-                for x in span.x0..span.x1 {
-                    let c = row + x;
-                    let zn = self.cg_z[c] + JACOBI_OMEGA * self.cg_inv[c] * (self.cg_r[c] - self.cg_a[c]);
-                    self.cg_z[c] = zn;
-                    rz += self.cg_r[c] as f64 * zn as f64;
-                }
+            for z in self.z0..self.z1 {
+                rz = postsmooth(z, &mut self.cg_z[z * sz..(z + 1) * sz], rz);
             }
             rz
         }
@@ -3504,21 +3379,12 @@ impl GasGrid {
         let base = self.density_floor.max(self.ambient_density);
         let sigma_outer = 1.0 - (-dt / SPONGE_TAU).exp();
         let sigma_inner = 0.45 * sigma_outer;
-        let nx = self.nx;
-        let ny = self.ny;
-        for &c in &self.open_sponge_cells {
-            let layer = self.open_sponge[c];
-            if layer == 0 || self.solid[c] != 0 || self.region[c] == 0 {
+        for &(c, b) in &self.open_sponge_cells {
+            if self.brick_active[b as usize] == 0 {
                 continue;
             }
-            let x = c % nx;
-            let y = (c / nx) % ny;
-            let z = c / (nx * ny);
-            let b = self.brick_of(x, y, z);
-            if self.brick_active[b] == 0 {
-                continue;
-            }
-            let sigma = if layer >= 2 { sigma_outer } else { sigma_inner };
+            let c = c as usize;
+            let sigma = if self.open_sponge[c] >= 2 { sigma_outer } else { sigma_inner };
             let r = self.density_floor.max(base + (self.rho[c] - base) * (1.0 - sigma));
             self.rho[c] = r;
             self.p[c] = c2 * r;
@@ -3624,10 +3490,14 @@ impl GasGrid {
         let sz0 = self.tracer_z0.saturating_sub(pad);
         let sz1 = nz.min(self.tracer_z1 + pad);
 
-        let sy = nx;
         let sz = nx * ny;
         let s = dt / self.h;
         let trace_cap = (self.max_speed * s).min(MAX_TRACE);
+        let travel = |velocity: f32| {
+            let d = velocity * s;
+            let d = if d > -trace_cap { d } else { -trace_cap };
+            if d < trace_cap { d } else { trace_cap }
+        };
         let max_x = nx as f32 - 1.001;
         let max_y = ny as f32 - 1.001;
         let max_z = nz as f32 - 1.001;
@@ -3653,53 +3523,40 @@ impl GasGrid {
                 let yf = y as f32;
                 let p_row = y * nx;
                 let row = z * sz + p_row;
-                for x in x0..x1 {
-                    let c = row + x;
-                    if self.solid[c] != 0 || self.region[c] == 0 {
-                        hn_p[p_row + x] = 0.0;
-                        fn_p[p_row + x] = 0.0;
-                        continue;
-                    }
-                    let bx_pos = clamp_f32(x as f32 - clamp_f32(self.cu[c] * s, -trace_cap, trace_cap), 0.0, max_x);
-                    let by_pos = clamp_f32(yf - clamp_f32(self.cv[c] * s, -trace_cap, trace_cap), 0.0, max_y);
-                    let bz_pos = clamp_f32(zf - clamp_f32(self.cw[c] * s, -trace_cap, trace_cap), 0.0, max_z);
-                    let i = bx_pos as usize;
-                    let j = by_pos as usize;
-                    let k = bz_pos as usize;
-                    let tx = bx_pos - i as f32;
-                    let ty = by_pos - j as f32;
-                    let tz = bz_pos - k as f32;
-                    let otx = 1.0 - tx;
-                    let oty = 1.0 - ty;
-                    let otz = 1.0 - tz;
-                    let base = (k * ny + j) * nx + i;
-                    let w000 = otx * oty * otz;
-                    let w100 = tx * oty * otz;
-                    let w010 = otx * ty * otz;
-                    let w110 = tx * ty * otz;
-                    let w001 = otx * oty * tz;
-                    let w101 = tx * oty * tz;
-                    let w011 = otx * ty * tz;
-                    let w111 = tx * ty * tz;
-                    unsafe {
-                        let hp = self.heat.as_ptr().add(base);
-                        let fp = self.fume.as_ptr().add(base);
-                        hn_p[p_row + x] = w000 * *hp
-                            + w100 * *hp.add(1)
-                            + w010 * *hp.add(sy)
-                            + w110 * *hp.add(sy + 1)
-                            + w001 * *hp.add(sz)
-                            + w101 * *hp.add(sz + 1)
-                            + w011 * *hp.add(sz + sy)
-                            + w111 * *hp.add(sz + sy + 1);
-                        fn_p[p_row + x] = w000 * *fp
-                            + w100 * *fp.add(1)
-                            + w010 * *fp.add(sy)
-                            + w110 * *fp.add(sy + 1)
-                            + w001 * *fp.add(sz)
-                            + w101 * *fp.add(sz + 1)
-                            + w011 * *fp.add(sz + sy)
-                            + w111 * *fp.add(sz + sy + 1);
+                let cells = row + x0..row + x1;
+                let targets = p_row + x0..p_row + x1;
+                let solid = &self.solid[cells.clone()];
+                let region = &self.region[cells.clone()];
+                let u = &self.cu[cells.clone()];
+                let v = &self.cv[cells.clone()];
+                let w = &self.cw[cells];
+                let heat = &mut hn_p[targets.clone()];
+                let fume = &mut fn_p[targets];
+                let position = |t: usize| [
+                    (x0 + t) as i32 as f32 - travel(u[t]),
+                    yf - travel(v[t]),
+                    zf - travel(w[t]),
+                ];
+                let max = [max_x, max_y, max_z];
+                let mut t = 0;
+                while t < heat.len() {
+                    if heat.len() - t >= 4
+                        && solid[t..t + 4] == [0; 4]
+                        && !region[t..t + 4].contains(&0) {
+                        let coords = std::array::from_fn::<_, 4, _>(|i| position(t + i));
+                        let (h, f) = sample_tracers(&self.heat, &self.fume, nx, ny, max, coords);
+                        heat[t..t + 4].copy_from_slice(&h);
+                        fume[t..t + 4].copy_from_slice(&f);
+                        t += 4;
+                    } else if solid[t] != 0 || region[t] == 0 {
+                        heat[t] = 0.0;
+                        fume[t] = 0.0;
+                        t += 1;
+                    } else {
+                        let ([h], [f]) = sample_tracers(&self.heat, &self.fume, nx, ny, max, [position(t)]);
+                        heat[t] = h;
+                        fume[t] = f;
+                        t += 1;
                     }
                 }
             }
@@ -3742,19 +3599,23 @@ impl GasGrid {
                     continue;
                 }
                 let p_row = y * nx;
-                let mut row_has = false;
-                for x in x0..x1 {
-                    let hn = hn_p[p_row + x];
-                    let fn_ = fn_p[p_row + x];
-                    h_p[p_row + x] = hn;
-                    f_p[p_row + x] = fn_;
-                    if hn != 0.0 || fn_ != 0.0 {
-                        b[0] = b[0].min(x);
-                        b[1] = b[1].max(x + 1);
-                        row_has = true;
-                    }
+                let range = p_row + x0..p_row + x1;
+                let h = &hn_p[range.clone()];
+                let f = &fn_p[range.clone()];
+                h_p[range.clone()].copy_from_slice(h);
+                f_p[range].copy_from_slice(f);
+                // This pass can only grow the previous tracer bounds.
+                if x0 >= self.tracer_x0 && x1 <= self.tracer_x1
+                    && y >= self.tracer_y0 && y < self.tracer_y1
+                    && z >= self.tracer_z0 && z < self.tracer_z1 {
+                    continue;
                 }
-                if row_has {
+                let mut nonzero = h.iter().zip(f).enumerate()
+                    .filter(|(_, (heat, fume))| **heat != 0.0 || **fume != 0.0);
+                if let Some((first, _)) = nonzero.next() {
+                    let last = nonzero.next_back().map_or(first, |(x, _)| x);
+                    b[0] = b[0].min(x0 + first);
+                    b[1] = b[1].max(x0 + last + 1);
                     b[2] = b[2].min(y);
                     b[3] = b[3].max(y + 1);
                     plane_has = true;
@@ -3880,8 +3741,7 @@ impl GasGrid {
 
     // ---- Wall faces & Telemetry bulk extraction ------------------------------------------------------------------
 
-    pub fn collect_wall_faces(&self, min_gauge: f32, min_watts: f32) -> Vec<WallFace> {
-        let mut out = Vec::new();
+    pub fn for_each_wall_face(&self, min_gauge: f32, min_watts: f32, mut visit: impl FnMut(WallFace)) {
         let area = self.h * self.h;
         let pa = self.ambient_pressure();
         let c2 = self.sound_speed * self.sound_speed;
@@ -3889,68 +3749,46 @@ impl GasGrid {
         let ny = self.ny;
         let nz = self.nz;
 
-        // Visit solid cells touching any active brick (including solid cells inside active bricks
-        // and the 1-cell border of neighboring bricks).
+        let strides = [1, nx, nx * ny];
         for &b in &self.active_bricks {
-            let (bx, by, bz) = self.brick_coords(b);
-            let gx0 = bx * BRICK;
-            let gx1 = nx.min(gx0 + BRICK);
-            let gy0 = by * BRICK;
-            let gy1 = ny.min(gy0 + BRICK);
-            let gz0 = bz * BRICK;
-            let gz1 = nz.min(gz0 + BRICK);
-
-            for gz in gz0..gz1 {
-                for gy in gy0..gy1 {
-                    let grow = (gz * ny + gy) * nx;
-                    for gx in gx0..gx1 {
-                        let gcell = grow + gx;
-                        if self.solid[gcell] != 0 || self.region[gcell] == 0 {
-                            continue;
-                        }
-                        let v = self.velocity(gx, gy, gz);
-                        let v2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-                        let r = self.rho[gcell];
-                        let excess = self.heat[gcell];
-                        let gauge = c2 * r - pa;
-
-                        for d in 0..6usize {
-                            let axis = d >> 1;
-                            // Direction from solid into gas is `sign`, so solid sits at `gas - sign`.
-                            let sign: isize = if (d & 1) == 0 { -1 } else { 1 };
-                            let sx_i = gx as isize - if axis == 0 { sign } else { 0 };
-                            let sy_i = gy as isize - if axis == 1 { sign } else { 0 };
-                            let sz_i = gz as isize - if axis == 2 { sign } else { 0 };
-                            if !self.inside(sx_i, sy_i, sz_i) {
-                                continue;
-                            }
-                            let solid_cell = self.index(sx_i as usize, sy_i as usize, sz_i as usize);
-                            if self.solid[solid_cell] == 0 {
-                                continue;
-                            }
-                            let normal_speed = v[axis];
-                            let along = (v2 - normal_speed * normal_speed).max(0.0).sqrt();
-                            let coeff = NATURAL_CONVECTION.max(r * along * SPECIFIC_HEAT * STANTON);
-                            let watts = coeff * excess * area;
-                            let shear = 0.5 * r * SKIN_FRICTION * along * along;
-                            if gauge.abs() < min_gauge && watts < min_watts && shear < MIN_SHEAR {
-                                continue;
-                            }
-                            out.push(WallFace {
-                                cell: solid_cell as i32,
-                                nx: if axis == 0 { sign as i8 } else { 0 },
-                                ny: if axis == 1 { sign as i8 } else { 0 },
-                                nz: if axis == 2 { sign as i8 } else { 0 },
-                                gauge,
-                                watts,
-                                shear,
-                            });
-                        }
-                    }
+            // A caller can edit a wall and query its load before the next step rebuilds the index.
+            let bits = if self.built_version == self.solid_version { self.brick_wall_cells[b] } else { u64::MAX };
+            if bits == 0 { continue; }
+            for (gx, gy, gz) in marked_cells(self.brick_coords(b), bits) {
+                if gx >= nx || gy >= ny || gz >= nz { continue; }
+                let gcell = (gz * ny + gy) * nx + gx;
+                if self.solid[gcell] != 0 || self.region[gcell] == 0 { continue; }
+                let mut dirs = self.solid_neighbours(gx, gy, gz, gcell);
+                if dirs == 0 { continue; }
+                let v = self.velocity(gx, gy, gz);
+                let v2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                let r = self.rho[gcell];
+                let excess = self.heat[gcell];
+                let gauge = c2 * r - pa;
+                while dirs != 0 {
+                    let d = dirs.trailing_zeros();
+                    dirs &= dirs - 1;
+                    let axis = (d >> 1) as usize;
+                    let sign = if d & 1 == 0 { -1 } else { 1 };
+                    let solid_cell = if sign < 0 { gcell + strides[axis] } else { gcell - strides[axis] };
+                    let normal_speed = v[axis];
+                    let along = (v2 - normal_speed * normal_speed).max(0.0).sqrt();
+                    let coeff = NATURAL_CONVECTION.max(r * along * SPECIFIC_HEAT * STANTON);
+                    let watts = coeff * excess * area;
+                    let shear = 0.5 * r * SKIN_FRICTION * along * along;
+                    if gauge.abs() < min_gauge && watts < min_watts && shear < MIN_SHEAR { continue; }
+                    visit(WallFace {
+                        cell: solid_cell as i32,
+                        nx: if axis == 0 { sign } else { 0 },
+                        ny: if axis == 1 { sign } else { 0 },
+                        nz: if axis == 2 { sign } else { 0 },
+                        gauge,
+                        watts,
+                        shear,
+                    });
                 }
             }
         }
-        out
     }
 
     pub fn collect_telemetry(&self, max_cells: usize, min_gauge: f32, min_heat: f32) -> Vec<(i32, f32, f32)> {
@@ -4003,6 +3841,69 @@ impl GasGrid {
 
 // ---- Standalone hot kernels ----------------------------------------------------------------------------------
 
+fn shift_field(a: &mut [f32], nx: usize, ny: usize, dx: i32, dy: i32, dz: i32, fill: f32) {
+    let plane = nx * ny;
+    if dx.unsigned_abs() as usize >= nx || dy.unsigned_abs() as usize >= ny
+        || dz.unsigned_abs() as usize >= a.len() / plane
+    {
+        a.fill(fill);
+        return;
+    }
+    let slide = |line: &mut [f32], delta: i32, stride: usize| {
+        let by = delta.unsigned_abs() as usize * stride;
+        let keep = line.len() - by;
+        if delta > 0 {
+            line.copy_within(by.., 0);
+            line[keep..].fill(fill);
+        } else {
+            line.copy_within(..keep, by);
+            line[..by].fill(fill);
+        }
+    };
+    if dz != 0 {
+        slide(a, dz, plane);
+    }
+    if dy != 0 {
+        for p in a.chunks_exact_mut(plane) { slide(p, dy, nx); }
+    }
+    if dx != 0 {
+        for row in a.chunks_exact_mut(nx) { slide(row, dx, 1); }
+    }
+}
+
+#[test]
+fn shifting_a_rectangular_field_matches_the_original_world_coordinates() {
+    let (nx, ny, nz) = (7, 5, 3);
+    let original: Vec<f32> = (0..nx * ny * nz).map(|i| i as f32 + 0.5).collect();
+    for dx in [-7, -2, 0, 3, 7] {
+        for dy in [-5, -1, 0, 2, 5] {
+            for dz in [-3, -1, 0, 1, 3] {
+                let mut a = original.clone();
+                shift_field(&mut a, nx, ny, dx, dy, dz, -1.0);
+                for (i, &v) in a.iter().enumerate() {
+                    let x = (i % nx) as i32 + dx;
+                    let y = ((i / nx) % ny) as i32 + dy;
+                    let z = (i / (nx * ny)) as i32 + dz;
+                    let want = if (0..nx as i32).contains(&x) && (0..ny as i32).contains(&y) && (0..nz as i32).contains(&z) {
+                        original[(z as usize * ny + y as usize) * nx + x as usize]
+                    } else { -1.0 };
+                    assert_eq!(v, want);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn marked_cells((bx, by, bz): (usize, usize, usize), mut bits: u64) -> impl Iterator<Item = (usize, usize, usize)> {
+    std::iter::from_fn(move || {
+        if bits == 0 { return None; }
+        let i = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        Some((bx * BRICK + i % BRICK, by * BRICK + (i / BRICK) % BRICK, bz * BRICK + i / (BRICK * BRICK)))
+    })
+}
+
 #[inline(always)]
 fn brick_coords(b: usize, bnx: usize, bny: usize) -> (usize, usize, usize) {
     let bx = b % bnx;
@@ -4017,47 +3918,108 @@ fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
 }
 
 #[inline(always)]
-fn sample_slice(
-    field: &[f32],
-    ex: usize,
-    ey: usize,
-    max_x: f32,
-    max_y: f32,
-    max_z: f32,
-    x: f32,
-    y: f32,
-    z: f32,
-) -> f32 {
-    let x = clamp_f32(x, 0.0, max_x);
-    let y = clamp_f32(y, 0.0, max_y);
-    let z = clamp_f32(z, 0.0, max_z);
-    let i = x as usize;
-    let j = y as usize;
-    let k = z as usize;
-    let fx0 = x - i as f32;
-    let fy0 = y - j as f32;
-    let fz0 = z - k as f32;
-    let base = (k * ey + j) * ex + i;
-    let dy = ex;
-    let dz = ey * ex;
-    unsafe {
-        let ptr = field.as_ptr();
-        let a000 = *ptr.add(base);
-        let a100 = *ptr.add(base + 1);
-        let a010 = *ptr.add(base + dy);
-        let a110 = *ptr.add(base + dy + 1);
-        let a001 = *ptr.add(base + dz);
-        let a101 = *ptr.add(base + dz + 1);
-        let a011 = *ptr.add(base + dz + dy);
-        let a111 = *ptr.add(base + dz + dy + 1);
-        let c00 = a000 + (a100 - a000) * fx0;
-        let c10 = a010 + (a110 - a010) * fx0;
-        let c01 = a001 + (a101 - a001) * fx0;
-        let c11 = a011 + (a111 - a011) * fx0;
-        let c0 = c00 + (c10 - c00) * fy0;
-        let c1 = c01 + (c11 - c01) * fy0;
-        c0 + (c1 - c0) * fz0
+fn advect_face_row<const AXIS: usize>(
+    dst: &mut [f32], field: &[f32], ex: usize, ey: usize, max: [f32; 3],
+    [x, y, z]: [usize; 3], scale: f32, normal: &[f32], tangent_a: &[f32], tangent_b: &[f32],
+    cell: usize, stride: usize,
+) {
+    let n = dst.len();
+    let normal = &normal[..n];
+    let a0 = &tangent_a[cell - stride..cell - stride + n];
+    let a1 = &tangent_a[cell..cell + n];
+    let b0 = &tangent_b[cell - stride..cell - stride + n];
+    let b1 = &tangent_b[cell..cell + n];
+    let position = |i: usize| {
+        let a = 0.5 * (a0[i] + a1[i]);
+        let b = 0.5 * (b0[i] + b1[i]);
+        let v = match AXIS {
+            0 => [normal[i], a, b],
+            1 => [a, normal[i], b],
+            _ => [a, b, normal[i]],
+        };
+        [
+            (x + i) as i32 as f32 - clamp_f32(v[0] * scale, -MAX_TRACE, MAX_TRACE),
+            y as i32 as f32 - clamp_f32(v[1] * scale, -MAX_TRACE, MAX_TRACE),
+            z as i32 as f32 - clamp_f32(v[2] * scale, -MAX_TRACE, MAX_TRACE),
+        ]
+    };
+    let (quads, tail) = dst.as_chunks_mut::<4>();
+    let tail_start = quads.len() * 4;
+    for (q, quad) in quads.iter_mut().enumerate() {
+        *quad = sample_slice(field, ex, ey, max, std::array::from_fn(|lane| position(4 * q + lane)));
     }
+    for (i, out) in tail.iter_mut().enumerate() {
+        *out = sample_slice(field, ex, ey, max, [position(tail_start + i)])[0];
+    }
+}
+
+#[inline(always)]
+fn sample_stencil<const N: usize>(
+    ex: usize, ey: usize, max: [f32; 3], positions: [[f32; 3]; N],
+) -> ([usize; N], [[f32; N]; 3]) {
+    let axis = |value: f32, limit| {
+        let p = clamp_f32(value, 0.0, limit);
+        // Grid dimensions are limited by MAX_CELLS; the lower clamp also maps NaN to zero.
+        let cell = unsafe { p.to_int_unchecked::<i32>() };
+        (cell as u32, p - cell as f32)
+    };
+    let x = positions.map(|p| axis(p[0], max[0]));
+    let y = positions.map(|p| axis(p[1], max[1]));
+    let z = positions.map(|p| axis(p[2], max[2]));
+    let plane = (ex * ey) as u32;
+    let base = std::array::from_fn(|i| (z[i].0 * plane + y[i].0 * ex as u32 + x[i].0) as usize);
+    (base, [x.map(|v| v.1), y.map(|v| v.1), z.map(|v| v.1)])
+}
+
+#[inline(always)]
+fn gather_corner<const N: usize>(field: &[f32], base: [usize; N], offset: usize) -> [f32; N] {
+    base.map(|b| unsafe { *field.get_unchecked(b + offset) })
+}
+
+#[inline(always)]
+fn sample_slice<const N: usize>(
+    field: &[f32], ex: usize, ey: usize, max: [f32; 3], positions: [[f32; 3]; N],
+) -> [f32; N] {
+    let dz = ey * ex;
+    let (base, [x, y, z]) = sample_stencil(ex, ey, max, positions);
+    let gather = |offset| gather_corner(field, base, offset);
+    let lerp = |a: [f32; N], b: [f32; N], t: [f32; N]| -> [f32; N] {
+        std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t[i])
+    };
+    let c00 = lerp(gather(0), gather(1), x);
+    let c10 = lerp(gather(ex), gather(ex + 1), x);
+    let c01 = lerp(gather(dz), gather(dz + 1), x);
+    let c11 = lerp(gather(dz + ex), gather(dz + ex + 1), x);
+    lerp(lerp(c00, c10, y), lerp(c01, c11, y), z)
+}
+
+#[inline(always)]
+fn sample_tracers<const N: usize>(
+    heat: &[f32], fume: &[f32], nx: usize, ny: usize, max: [f32; 3], positions: [[f32; 3]; N],
+) -> ([f32; N], [f32; N]) {
+    let (base, [tx, ty, tz]) = sample_stencil(nx, ny, max, positions);
+    let sz = nx * ny;
+    let offsets = [0, 1, nx, nx + 1, sz, sz + 1, sz + nx, sz + nx + 1];
+    let weights: [[f32; 8]; N] = std::array::from_fn(|i| {
+        let [x, y, z] = [tx[i], ty[i], tz[i]];
+        let [ox, oy, oz] = [1.0 - x, 1.0 - y, 1.0 - z];
+        [
+            ox * oy * oz, x * oy * oz, ox * y * oz, x * y * oz,
+            ox * oy * z, x * oy * z, ox * y * z, x * y * z,
+        ]
+    });
+    let sample = |f: &[f32]| {
+        let a = gather_corner(f, base, 0);
+        let mut sum: [f32; N] = std::array::from_fn(|i| weights[i][0] * a[i]);
+        for corner in 1..8 {
+            let a = gather_corner(f, base, offsets[corner]);
+            for i in 0..N {
+                sum[i] += weights[i][corner] * a[i];
+            }
+        }
+        sum
+    };
+    (sample(heat), sample(fume))
 }
 
 #[inline(always)]
@@ -4097,9 +4059,10 @@ fn apply_a_plane(
             dst_plane[p_row + nx - 1] = masked_at(src, diag, gas_mask, row + nx - 1, k, sy, sz);
             xb = nx - 1;
         }
-        for x in xa..xb {
-            let c = row + x;
-            dst_plane[p_row + x] = unsafe {
+        let start = row + xa;
+        for (i, dst) in dst_plane[p_row + xa..p_row + xb].iter_mut().enumerate() {
+            let c = start + i;
+            *dst = unsafe {
                 *diag.get_unchecked(c) * *src.get_unchecked(c)
                     - k * (*src.get_unchecked(c - 1)
                         + *src.get_unchecked(c + 1)
@@ -4151,30 +4114,7 @@ fn rbgs_lvl0_zero_start(lvl: &mut MgLevel, spans: &[RowSpan]) {
             parity ^= 1;
         }
     }
-    rbgs_lvl0_pass(lvl, 1, spans);
-}
-
-fn rbgs_lvl0_pass(lvl: &mut MgLevel, color: usize, spans: &[RowSpan]) {
-    let sy = lvl.px;
-    let sz = lvl.px * lvl.py;
-    for &span in spans {
-        let row = ((span.z + 1) * lvl.py + (span.y + 1)) * lvl.px + 1;
-        let mut fx = span.x0 + ((span.x0 ^ span.y ^ span.z ^ color) & 1);
-        while fx < span.x1 {
-            let i = row + fx;
-            let inv = lvl.inv_diag[i];
-            if inv > 0.0 {
-                let sum = lvl.w0[i] * lvl.u[i - 1]
-                    + lvl.w1[i] * lvl.u[i + 1]
-                    + lvl.w2[i] * lvl.u[i - sy]
-                    + lvl.w3[i] * lvl.u[i + sy]
-                    + lvl.w4[i] * lvl.u[i - sz]
-                    + lvl.w5[i] * lvl.u[i + sz];
-                lvl.u[i] = (lvl.rhs[i] + sum) * inv;
-            }
-            fx += 2;
-        }
-    }
+    lvl.smooth_color(1);
 }
 
 fn rbgs_coarse_zero_start(lvl: &mut MgLevel) {
@@ -4190,32 +4130,7 @@ fn rbgs_coarse_zero_start(lvl: &mut MgLevel) {
             }
         }
     }
-    rbgs_coarse_pass(lvl, 1);
-}
-
-fn rbgs_coarse_pass(lvl: &mut MgLevel, color: usize) {
-    let sy = lvl.px;
-    let sz = lvl.px * lvl.py;
-    for gz in 0..lvl.lz {
-        for gy in 0..lvl.ly {
-            let base = ((gz + 1) * lvl.py + (gy + 1)) * lvl.px + 1;
-            let mut gx = (gy ^ gz ^ color) & 1;
-            while gx < lvl.lx {
-                let i = base + gx;
-                let inv = lvl.inv_diag[i];
-                if inv > 0.0 {
-                    let sum = lvl.w0[i] * lvl.u[i - 1]
-                        + lvl.w1[i] * lvl.u[i + 1]
-                        + lvl.w2[i] * lvl.u[i - sy]
-                        + lvl.w3[i] * lvl.u[i + sy]
-                        + lvl.w4[i] * lvl.u[i - sz]
-                        + lvl.w5[i] * lvl.u[i + sz];
-                    lvl.u[i] = (lvl.rhs[i] + sum) * inv;
-                }
-                gx += 2;
-            }
-        }
-    }
+    lvl.smooth_color(1);
 }
 
 fn compute_coarse_res(lvl: &mut MgLevel) {

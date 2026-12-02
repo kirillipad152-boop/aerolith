@@ -37,6 +37,7 @@ public final class GasDomain {
     private final int[] singleOpenCell = new int[1];
     private int[] injectXyz = new int[192];
     private int[] discXyz = new int[128];
+    private int[] sprayCells = NO_OPEN_CELLS;
 
     private int stepsSinceTerrain = Integer.MAX_VALUE;
     private double smoothedMillis;
@@ -360,7 +361,9 @@ public final class GasDomain {
         int z0 = (int) Math.floor(Math.min(pz, pz + az * reach) - rMax) - oz, z1 = (int) Math.ceil(Math.max(pz, pz + az * reach) + rMax) - oz;
         x0 = Math.max(0, x0); y0 = Math.max(0, y0); z0 = Math.max(0, z0);
         x1 = Math.min(nx, x1); y1 = Math.min(ny, y1); z1 = Math.min(nz, z1);
-        int[] xyz = new int[3 * MAX_SPRAY_CELLS];
+        if (x0 >= x1 || y0 >= y1 || z0 >= z1) return 0;
+        int capacity = Math.min(MAX_SPRAY_CELLS, (x1 - x0) * (y1 - y0) * (z1 - z0));
+        if (sprayCells.length < capacity) sprayCells = new int[capacity];
         int count = 0;
         for (int z = z0; z < z1 && count < MAX_SPRAY_CELLS; z++) for (int y = y0; y < y1 && count < MAX_SPRAY_CELLS; y++) for (int x = x0; x < x1 && count < MAX_SPRAY_CELLS; x++) {
             int cell = cell(x, y, z);
@@ -371,15 +374,10 @@ public final class GasDomain {
             double perp2 = dx * dx + dy * dy + dz * dz - s * s;
             double r = 0.3 + s * spread;
             if (perp2 > r * r) continue;
-            xyz[count * 3] = x;
-            xyz[count * 3 + 1] = y;
-            xyz[count * 3 + 2] = z;
-            count++;
+            sprayCells[count++] = cell;
         }
         if (count == 0) return 0;
-        double[] each = new double[count];
-        java.util.Arrays.fill(each, kgPerSecond / count);
-        grid.addWater(xyz, each, count);
+        grid.addUniformWater(sprayCells, count, kgPerSecond / count);
         return count;
     }
 

@@ -125,6 +125,37 @@ class GasDomainTest {
     }
 
     @Test
+    void aStillOverlappingMouthResetsItsGasWithoutActuallyClosingTheHole() {
+        var d = new GasDomain(12);
+        try (var g = d.grid) {
+            int mouth = d.cell(6, 6, 6);
+            d.craft[mouth] = -1;
+            d.commitSolids(mouth);
+            g.inject(6, 6, 6, 80, 0, 0, 0, 2000, 1, DT);
+            g.step(DT);
+            assertTrue(g.heat(6, 6, 6) > 10);
+            assertTrue(d.commitSolids(new int[]{mouth, mouth, -1}), "legacy merge reports an opened mouth");
+            assertEquals(0f, g.heat(6, 6, 6));
+            assertEquals(g.ambientDensity(), g.density(6, 6, 6));
+            assertTrue(!g.isSolid(6, 6, 6));
+            assertEquals(-1, d.craft[mouth], "the caller's mask must not be used as native scratch");
+        }
+    }
+
+    @Test
+    void largeAndClippedSpraysKeepTheSameCellLimit() {
+        var d = new GasDomain(48, 24, 48);
+        d.place(0, 0, 0);
+        try (var grid = d.grid) {
+            assertEquals(8192, d.sprayWater(24.5, 23.5, 24.5, 0, -1, 0, 240, 1.2, 45));
+            assertEquals(1, d.sprayWater(8.5, 5.5, 8.5, 0, -1, 0, 15, 0.02, 0.3));
+            assertEquals(0, d.sprayWater(-20, 5.5, 8.5, -1, 0, 0, 15, 0.5, 12));
+            grid.step(DT);
+            assertEquals(0, grid.steamKgPerSecond(), "all three sprays hit cold air or missed");
+        }
+    }
+
+    @Test
     void aWideFlatDomainPlacesTheOutletAQuarterInAlongItsShortAxis() {
         var d = new GasDomain(40, 16, 40);
         d.follow(100.5, 200.5, 300.5, 0, -1, 0);

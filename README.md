@@ -221,6 +221,33 @@ This is not an implementation of interactive sub-levels. Thrown items collide wi
 
 ## Performance
 
+For powered flight the solver indexes thruster surfaces once on hull construction, rather than filtering
+all panels in every substep. In a Linux native benchmark on one pinned core, a 32×1×32 craft with 2,176
+exposed panels and two powered thrusters took **385.30 → 194.37 µs of CPU per tick** in a sustained
+atmospheric turn. Straight flight took **8.32 → 1.85 µs** in air and **7.16 → 0.98 µs** in vacuum.
+The atmospheric panel calculation was also inlined; its equations, panel count and physics substeps did
+not change. All 13 final pose and velocity components matched bit-for-bit in these runs. Medians of ten
+alternating before/after runs, excluding hull construction and warm-up. These are native solver timings,
+not Minecraft FPS or server MSPT. To repeat the scenarios from `native/`:
+
+```
+AEROLITH_TICK_BUDGET_MS=0 AEROLITH_THREADS=1 cargo test --locked --release bench_powered_flight -- --ignored --nocapture --test-threads=1
+```
+
+For the **local gas simulation** (not the exhaust ray sampler), `tools/GasStepBench.java` runs the
+same inputs against a packaged JAR without Minecraft. `work` includes committing the terrain and
+craft masks, injecting gas and water, stepping the grid and returning wall loads through JNI. The
+checksums cover the per-step solver statistics, ordered wall loads and evaporation, plus four
+whole-grid snapshots of density, pressure, heat, smoke and all three velocity components. Window
+relocation, editing the masks, hashing the results and Minecraft's world access are not timed. Use the
+same JDK and worker count for both JARs:
+
+```sh
+jar=build/libs/aerolith-0.4.24.jar
+javac -proc:none -cp "$jar" -d build/gas-bench tools/GasStepBench.java
+AEROLITH_THREADS=1 java --enable-native-access=ALL-UNNAMED -cp "build/gas-bench:$jar" GasStepBench
+```
+
 Run `/aerolith airflow` on the client to toggle animated streamlines around the craft you are riding, looking at, or nearest to
 within 64 blocks. `/aerolith airflow on` and `/aerolith airflow off` also work without operator permissions. The HUD shows
 airspeed relative to the craft and local air density from the server. The lines show the direction and speed of the flow

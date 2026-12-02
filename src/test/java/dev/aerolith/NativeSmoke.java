@@ -72,7 +72,9 @@ final class NativeSmoke {
     }
 
     private static void checkGas() {
-        try (var grid = new dev.aerolith.gas.GasGrid(16, 16, 16, 1f)) {
+        var domain = new dev.aerolith.gas.GasDomain(16);
+        domain.place(0, 0, 0);
+        try (var grid = domain.grid) {
             grid.setAmbient(1.225f);
             grid.setSolid(8, 4, 8, true);
             for (int i = 0; i < 6; i++) {
@@ -87,6 +89,9 @@ final class NativeSmoke {
                 throw new AssertionError("The native gas solver did not produce expected plume/pressure: peak="
                         + peak + " h6=" + h6 + " h7=" + h7 + " h8=" + h8);
             }
+            domain.sprayWater(8.5, 8.5, 8.5, 0, -1, 0, 12, 0.15, 3);
+            grid.step(0.05f);
+            if (!(grid.steamKgPerSecond() > 0)) throw new AssertionError("The packaged gas solver did not evaporate water");
         }
     }
 

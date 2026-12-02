@@ -473,11 +473,8 @@ pub(super) fn apply_forces(
         }
     }
     if craft.throttle > 0.0 {
-        for surface in craft
-            .surfaces
-            .iter()
-            .filter(|s| matches!(s.kind, SurfaceKind::Thrust))
-        {
+        for &i in &craft.thrusters {
+            let surface = &craft.surfaces[i];
             let thrust = (pose.rotation * surface.direction) * (craft.throttle * surface.magnitude);
             force += thrust;
             torque += (pose * surface.point - com).cross(&thrust);
@@ -607,6 +604,8 @@ fn cached_exposure(craft: &Craft, surface: usize) -> f64 {
     craft.shadow.as_ref().and_then(|shadow| shadow.weights.get(surface)).copied().unwrap_or(1.)
 }
 
+// Keep the three returned vectors in the panel loop instead of copying them through the stack.
+#[inline(always)]
 fn air_impulse(
     craft: &Craft, surface: &Surface, com: Pos, velocity: Vec3, spin: Vec3,
     density: f64, dt: f64, water: Option<(&WaterGrid, &Pose)>, exposure: f64,

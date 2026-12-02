@@ -5,6 +5,9 @@ and say plainly what was checked in a live game and what only in unit tests. Do 
 the owner says so ("залей"); that permission does not carry over to the next change. Do not overwrite the owner's
 config or worlds.
 
+For the newer 0.4.24 gas optimization pass, see [Performance in the README](../README.md#performance)
+and `tools/GasStepBench.java`. The port notes and platform caveats below describe earlier builds.
+
 ## STATE OF THE RUST PORT (read this before the sections below, which describe the Java solver of 0.4.20)
 
 The solver now lives in Rust (`native/src/gas.rs`, `gas_bridge.rs`; Java `GasGrid` is a thin JNI wrapper over `gas/NativeGas`,

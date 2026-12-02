@@ -185,6 +185,10 @@ public final class GasGrid implements AutoCloseable {
         if (count > 0) NativeGas.addWaterBatch(handle, xyz, kgPerSecond, count);
     }
 
+    void addUniformWater(int[] cells, int count, double kgPerCellPerSecond) {
+        NativeGas.addUniformWater(handle, cells, count, kgPerCellPerSecond);
+    }
+
     /** Steam made in the last step, kg/s. */
     public double steamKgPerSecond() { return NativeGas.steamRate(handle); }
 
