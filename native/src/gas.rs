@@ -15,11 +15,20 @@ const BRICK: usize = 4;
 const PARALLEL_CELLS: usize = 16_000;
 const MAX_TRACE: f32 = 6.0;
 const STANTON: f32 = 0.004;
+/// Skin-friction coefficient of the gas running along a wall (of the order of a turbulent boundary layer).
+const SKIN_FRICTION: f32 = 0.004;
+/// A wall face is reported for its shear alone only above this, Pa (the weakest soil to be torn loose needs about 0.1).
+const MIN_SHEAR: f32 = 0.05;
 const SPECIFIC_HEAT: f32 = 1400.0;
 const NATURAL_CONVECTION: f32 = 8.0;
 const JACOBI_OMEGA: f32 = 0.8;
 const OPEN_BOUNDARY_K: f32 = 1.0;
 const SPONGE_TAU: f32 = 0.12;
+/// Water sprayed into hot gas: latent heat of vaporisation, J/kg, and the heat that takes 20 C water to 100 C, J/kg.
+const WATER_LATENT: f32 = 2.26e6;
+const WATER_WARMING: f32 = 4186.0 * 80.0;
+/// Steam leaves at 100 C: its temperature above the 20 C ambient the heat tracer is measured from.
+const STEAM_EXCESS: f32 = 80.0;
 
 pub(crate) const PHASES_COUNT: usize = 7;
 
@@ -39,6 +48,8 @@ pub(crate) struct WallFace {
     pub nz: i8,
     pub gauge: f32,
     pub watts: f32,
+    /// Shear stress of the gas running along the wall, Pa: half rho Cf u_t squared.
+    pub shear: f32,
 }
 
 /// One coarse level of the Galerkin Multigrid hierarchy.
@@ -159,6 +170,11 @@ pub(crate) struct GasGrid {
     source_heat: Vec<f32>,
     source_fume: Vec<f32>,
     source_cells: Vec<usize>,
+    /// Water sprayed into each cell this step, kg/s, and the cells that have some.
+    water: Vec<f32>,
+    water_cells: Vec<usize>,
+    steam_rate: f64,
+    latent_watts: f64,
     heat_next: Vec<f32>,
     fume_next: Vec<f32>,
     shift_tmp: Vec<f32>,
@@ -304,6 +320,10 @@ impl GasGrid {
             source: vec![0.0; cells],
             source_heat: vec![0.0; cells],
             source_fume: vec![0.0; cells],
+            water: vec![0.0; cells],
+            water_cells: Vec::new(),
+            steam_rate: 0.0,
+            latent_watts: 0.0,
             source_cells: Vec::with_capacity(64),
             heat_next: vec![0.0; cells],
             fume_next: vec![0.0; cells],
@@ -968,6 +988,8 @@ impl GasGrid {
         t = self.lap(0, t);
 
         if self.active_bricks.is_empty() {
+            self.steam_rate = 0.0;
+            self.latent_watts = 0.0;
             self.cells_last_step = 0;
             self.decay_tracers(dt);
             self.clear_sources();
@@ -1004,6 +1026,7 @@ impl GasGrid {
 
         self.advect_tracers(dt);
         self.mix_sources(dt);
+        self.apply_water(dt);
         self.decay_tracers(dt);
         self.clear_sources();
         self.lap(5, t);
@@ -1041,7 +1064,84 @@ impl GasGrid {
         }
     }
 
+    /// Sprays {@code kg_per_s} of water into a cell for the coming step. It evaporates there as far as the gas in the cell
+    /// has heat to give (see {@code apply_water}); what it cannot evaporate is dropped.
+    pub fn add_water(&mut self, x: usize, y: usize, z: usize, kg_per_s: f64) {
+        let c = self.index(x, y, z);
+        if self.solid[c] != 0 || !(kg_per_s > 0.0) || !kg_per_s.is_finite() {
+            return;
+        }
+        if self.water[c] == 0.0 {
+            self.water_cells.push(c);
+        }
+        self.water[c] += kg_per_s as f32;
+    }
+
+    /// Water meets hot gas: per cell, the water that arrived this step evaporates until it is all gone or the gas has cooled
+    /// to the steam's own temperature. The gas gives up {@code latent + warming} per kilogram, the steam adds its mass
+    /// (so a closed volume pressurises) and is marked in the smoke tracer; the cell's heat is then the mixture's.
+    fn apply_water(&mut self, dt: f32) {
+        self.steam_rate = 0.0;
+        self.latent_watts = 0.0;
+        if self.water_cells.is_empty() || !(dt > 0.0) {
+            return;
+        }
+        let volume = self.h * self.h * self.h;
+        let per_kg = WATER_LATENT + WATER_WARMING;
+        let c2 = self.sound_speed * self.sound_speed;
+        let nx = self.nx;
+        let ny = self.ny;
+        let mut steam_kg = 0.0f64;
+        for i in 0..self.water_cells.len() {
+            let c = self.water_cells[i];
+            if self.solid[c] != 0 || self.region[c] == 0 {
+                continue;
+            }
+            let theta = self.heat[c];
+            if theta <= STEAM_EXCESS {
+                continue;
+            }
+            let rho = self.density_floor.max(self.rho[c]);
+            let supplied = self.water[c] * dt / volume;
+            let evaporable = rho * SPECIFIC_HEAT * (theta - STEAM_EXCESS) / per_kg;
+            let m = supplied.min(evaporable);
+            if !(m > 0.0) {
+                continue;
+            }
+            let cooled = theta - m * per_kg / (rho * SPECIFIC_HEAT);
+            let total = rho + m;
+            self.heat[c] = (cooled * rho + STEAM_EXCESS * m) / total;
+            self.fume[c] = (self.fume[c] * rho + m) / total;
+            self.rho[c] = total;
+            self.p[c] = c2 * total;
+            steam_kg += (m * volume) as f64;
+            let x = c % nx;
+            let y = (c / nx) % ny;
+            let z = c / (nx * ny);
+            let b = self.brick_of(x, y, z);
+            self.brick_warm[b] = 1;
+            self.tracer_x0 = self.tracer_x0.min(x);
+            self.tracer_x1 = self.tracer_x1.max(x + 1);
+            self.tracer_y0 = self.tracer_y0.min(y);
+            self.tracer_y1 = self.tracer_y1.max(y + 1);
+            self.tracer_z0 = self.tracer_z0.min(z);
+            self.tracer_z1 = self.tracer_z1.max(z + 1);
+        }
+        self.mass_injected += steam_kg;
+        self.steam_rate = steam_kg / dt as f64;
+        self.latent_watts = self.steam_rate * per_kg as f64;
+    }
+
+    /// Steam made in the last step, kg/s, and the heat it took from the gas, W.
+    pub fn water_stats(&self) -> (f64, f64) {
+        (self.steam_rate, self.latent_watts)
+    }
+
     fn clear_sources(&mut self) {
+        for &c in &self.water_cells {
+            self.water[c] = 0.0;
+        }
+        self.water_cells.clear();
         for &c in &self.source_cells {
             self.source[c] = 0.0;
             self.source_heat[c] = 0.0;
@@ -3832,7 +3932,8 @@ impl GasGrid {
                             let along = (v2 - normal_speed * normal_speed).max(0.0).sqrt();
                             let coeff = NATURAL_CONVECTION.max(r * along * SPECIFIC_HEAT * STANTON);
                             let watts = coeff * excess * area;
-                            if gauge.abs() < min_gauge && watts < min_watts {
+                            let shear = 0.5 * r * SKIN_FRICTION * along * along;
+                            if gauge.abs() < min_gauge && watts < min_watts && shear < MIN_SHEAR {
                                 continue;
                             }
                             out.push(WallFace {
@@ -3842,6 +3943,7 @@ impl GasGrid {
                                 nz: if axis == 2 { sign as i8 } else { 0 },
                                 gauge,
                                 watts,
+                                shear,
                             });
                         }
                     }

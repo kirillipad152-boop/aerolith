@@ -132,9 +132,20 @@ public final class InternalApi {
         GasWorld.budgetMillis = Math.max(0, milliseconds);
     }
 
+    public static void sprayWater(ServerLevel level, Object key, Vec3 position, Vec3 direction, double kgPerSecond,
+                                  double halfAngleRadians, double rangeMeters) {
+        GasWorld.of(level).spray(key, position, direction, kgPerSecond, halfAngleRadians, rangeMeters);
+    }
+
+    public static void stopWater(ServerLevel level, Object key) {
+        var world = GasWorld.peek(level);
+        if (world != null) world.stopSpray(key);
+    }
+
     public static GasStats gasStats(ServerLevel level) {
         var s = GasWorld.of(level).stats();
-        return new GasStats(s.nozzles(), s.groups(), s.workerMillisLastTick(), s.mainMillisLastTick(), s.budgetMillis(), s.skippedLastTick());
+        return new GasStats(s.nozzles(), s.groups(), s.workerMillisLastTick(), s.mainMillisLastTick(), s.budgetMillis(), s.skippedLastTick(),
+                s.steamKgPerSecond(), s.latentWatts(), s.waterKgPerSecond());
     }
 
     public static boolean showExhaustOverlay(ServerPlayer observer, ExhaustSample sample) {

@@ -175,6 +175,26 @@ public final class AerolithApi {
     }
 
     /** What the gas simulation of a level is costing: the number of nozzles, last tick's time and the limit. */
+    /**
+     * Sprays water from a deluge nozzle for this tick: at {@code position}, along {@code direction}, {@code kgPerSecond} of
+     * it, in a cone of {@code halfAngleRadians} up to {@code rangeMeters} (at most 64) or the first solid. Call it every tick
+     * the valve is open. The water acts on the gas simulation of the box it points into, while that box has firing nozzles:
+     * in hot gas it evaporates, takes its latent heat (about 2.6 MJ per kilogram) from the gas, and leaves steam; the heat
+     * the gas then carries to walls is smaller by that much. It is not drawn from anywhere: the caller decides what a
+     * kilogram costs. A flow of zero or less stops the spray.
+     */
+    public static void sprayWater(ServerLevel level, Object key, Vec3 position, Vec3 direction, double kgPerSecond,
+                                  double halfAngleRadians, double rangeMeters) {
+        InternalApi.sprayWater(Objects.requireNonNull(level, "level"), Objects.requireNonNull(key, "key"),
+                Objects.requireNonNull(position, "position"), Objects.requireNonNull(direction, "direction"),
+                kgPerSecond, halfAngleRadians, rangeMeters);
+    }
+
+    /** Stops a spray started with {@link #sprayWater}; harmless if there is none. */
+    public static void stopWater(ServerLevel level, Object key) {
+        InternalApi.stopWater(Objects.requireNonNull(level, "level"), Objects.requireNonNull(key, "key"));
+    }
+
     public static GasStats gasStats(ServerLevel level) {
         return InternalApi.gasStats(Objects.requireNonNull(level, "level"));
     }

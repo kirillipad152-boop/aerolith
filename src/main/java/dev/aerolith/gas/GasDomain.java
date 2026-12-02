@@ -13,6 +13,7 @@ import java.util.List;
 public final class GasDomain {
     public static final int DEFAULT_SIZE = 24;
     private static final int MARGIN = 4;
+    private static final int MAX_SPRAY_CELLS = 8192;
     private static final int[] NO_OPEN_CELLS = new int[0];
 
     /** Extent in cells along x, y and z. */
@@ -330,6 +331,55 @@ public final class GasDomain {
                 count++;
             }
         }
+        return count;
+    }
+
+    /**
+     * Sprays {@code kgPerSecond} of water in a cone: from the world point along the axis, spreading by
+     * {@code halfAngleRadians}, over {@code range} metres or up to the first solid. The water is shared equally among the
+     * cells of the cone that hold gas (not solid); what evaporates is up to the heat in them, see
+     * {@link GasGrid#addWater}. Returns how many cells got water.
+     */
+    public int sprayWater(double px, double py, double pz, double axisX, double axisY, double axisZ,
+                          double kgPerSecond, double halfAngleRadians, double range) {
+        double len = Math.sqrt(axisX * axisX + axisY * axisY + axisZ * axisZ);
+        if (!placed || !(len > 1e-9) || !(kgPerSecond > 0) || !(range > 0)) return 0;
+        double ax = axisX / len, ay = axisY / len, az = axisZ / len;
+        double spread = Math.tan(Math.clamp(halfAngleRadians, 0.01, 1.2));
+        // How far the spray gets before it meets a wall.
+        double reach = range;
+        for (double t = 0.5; t <= range; t += 0.5) {
+            int cx = (int) Math.floor(px + ax * t) - ox, cy = (int) Math.floor(py + ay * t) - oy, cz = (int) Math.floor(pz + az * t) - oz;
+            if (cx < 0 || cy < 0 || cz < 0 || cx >= nx || cy >= ny || cz >= nz) { reach = t; break; }
+            int cell = cell(cx, cy, cz);
+            if ((terrain[cell] | craft[cell]) != 0) { reach = t; break; }
+        }
+        double rMax = 0.3 + reach * spread;
+        int x0 = (int) Math.floor(Math.min(px, px + ax * reach) - rMax) - ox, x1 = (int) Math.ceil(Math.max(px, px + ax * reach) + rMax) - ox;
+        int y0 = (int) Math.floor(Math.min(py, py + ay * reach) - rMax) - oy, y1 = (int) Math.ceil(Math.max(py, py + ay * reach) + rMax) - oy;
+        int z0 = (int) Math.floor(Math.min(pz, pz + az * reach) - rMax) - oz, z1 = (int) Math.ceil(Math.max(pz, pz + az * reach) + rMax) - oz;
+        x0 = Math.max(0, x0); y0 = Math.max(0, y0); z0 = Math.max(0, z0);
+        x1 = Math.min(nx, x1); y1 = Math.min(ny, y1); z1 = Math.min(nz, z1);
+        int[] xyz = new int[3 * MAX_SPRAY_CELLS];
+        int count = 0;
+        for (int z = z0; z < z1 && count < MAX_SPRAY_CELLS; z++) for (int y = y0; y < y1 && count < MAX_SPRAY_CELLS; y++) for (int x = x0; x < x1 && count < MAX_SPRAY_CELLS; x++) {
+            int cell = cell(x, y, z);
+            if ((terrain[cell] | craft[cell]) != 0) continue;
+            double dx = ox + x + 0.5 - px, dy = oy + y + 0.5 - py, dz = oz + z + 0.5 - pz;
+            double s = dx * ax + dy * ay + dz * az;
+            if (s < 0 || s > reach) continue;
+            double perp2 = dx * dx + dy * dy + dz * dz - s * s;
+            double r = 0.3 + s * spread;
+            if (perp2 > r * r) continue;
+            xyz[count * 3] = x;
+            xyz[count * 3 + 1] = y;
+            xyz[count * 3 + 2] = z;
+            count++;
+        }
+        if (count == 0) return 0;
+        double[] each = new double[count];
+        java.util.Arrays.fill(each, kgPerSecond / count);
+        grid.addWater(xyz, each, count);
         return count;
     }
 

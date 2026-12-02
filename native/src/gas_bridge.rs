@@ -641,7 +641,7 @@ pub extern "system" fn Java_dev_aerolith_gas_NativeGas_collectWallFaces<'a>(
 ) -> JDoubleArray<'a> {
     env.with_env(|env| {
         let faces = in_gas(handle, |h| Ok(h.grid.collect_wall_faces(min_gauge, min_watts)))?;
-        let mut flat = Vec::with_capacity(faces.len() * 6);
+        let mut flat = Vec::with_capacity(faces.len() * 7);
         for f in faces {
             flat.push(f.cell as f64);
             flat.push(f.nx as f64);
@@ -649,6 +649,7 @@ pub extern "system" fn Java_dev_aerolith_gas_NativeGas_collectWallFaces<'a>(
             flat.push(f.nz as f64);
             flat.push(f.gauge as f64);
             flat.push(f.watts as f64);
+            flat.push(f.shear as f64);
         }
         let arr = env.new_double_array(flat.len())?;
         if !flat.is_empty() {
@@ -694,4 +695,51 @@ pub extern "system" fn Java_dev_aerolith_gas_NativeGas_collectTelemetry<'a>(
         Ok(n as jint)
     })
     .resolve::<JavaException>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_aerolith_gas_NativeGas_addWaterBatch<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    handle: jlong,
+    xyz: JIntArray<'a>,
+    kg_per_s: JDoubleArray<'a>,
+    count: jint,
+) {
+    env.with_env(|env| {
+        if count <= 0 {
+            return Ok(());
+        }
+        let coords = read_array(env, &xyz, 3 * 8192)?;
+        let rates: Vec<f64> = read_array(env, &kg_per_s, 8192)?;
+        let n = (count as usize).min(coords.len() / 3).min(rates.len());
+        in_gas(handle, |h| {
+            for i in 0..n {
+                let (ux, uy, uz) = check_cell(&h.grid, coords[i * 3], coords[i * 3 + 1], coords[i * 3 + 2])?;
+                h.grid.add_water(ux, uy, uz, rates[i]);
+            }
+            Ok(())
+        })
+    })
+    .resolve::<JavaException>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_aerolith_gas_NativeGas_steamRate<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    handle: jlong,
+) -> jdouble {
+    env.with_env(|_| in_gas(handle, |h| Ok(h.grid.water_stats().0)))
+        .resolve::<JavaException>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_aerolith_gas_NativeGas_latentWatts<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    handle: jlong,
+) -> jdouble {
+    env.with_env(|_| in_gas(handle, |h| Ok(h.grid.water_stats().1)))
+        .resolve::<JavaException>()
 }

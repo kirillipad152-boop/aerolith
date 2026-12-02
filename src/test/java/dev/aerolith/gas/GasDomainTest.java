@@ -225,4 +225,168 @@ class GasDomainTest {
         assertEquals(0f, d.grid.heat(24, 18, 8), 1e-6f, "cells outside combined boxes stay untouched");
         assertEquals(0f, d.grid.gaugePressure(24, 18, 8), 1f, "cells outside combined boxes remain at ambient pressure");
     }
+
+    /** Total heat that reaches the solid cells of a pad box after a minute of a jet, with or without a deluge. */
+    private static double padHeat(boolean deluge, double[] steamOut) {
+        var d = new GasDomain(40, 16, 40);
+        d.follow(100.5, 200.5, 300.5, 0, -1, 0);
+        d.grid.setAmbient(1.225f);
+        int cy = (int) Math.floor(200.5) - d.originY();
+        for (int x = 0; x < 40; x++) for (int z = 0; z < 40; z++) d.terrain[d.cell(x, cy - 4, z)] = 1;
+        d.terrainSampled();
+        double heat = 0, steam = 0;
+        for (int i = 0; i < 60; i++) {
+            d.commitSolids();
+            d.inject(100.5, 200.5, 300.5, 0, -1, 0, 0.42, 120, 3000, 2000, DT);
+            // two deluge nozzles on either side of the jet, 3 m up and 5 m out, aiming at its axis
+            if (deluge) {
+                d.sprayWater(105.5, 202.5, 300.5, -1, -0.45, 0, 150, 0.45, 16);
+                d.sprayWater(95.5, 202.5, 300.5, 1, -0.45, 0, 150, 0.45, 16);
+            }
+            d.step(DT);
+            if (i >= 30) {
+                double[] sum = {0};
+                d.grid.forEachWallFace((sx, sy, sz, nx, ny, nz, gauge, watts, area) -> sum[0] += watts);
+                heat += sum[0];
+                steam += d.grid.steamKgPerSecond();
+            }
+        }
+        steamOut[0] = steam / 30;
+        return heat / 30;
+    }
+
+    @Test
+    void aDelugeBesideTheJetCarriesHeatAwayAsSteamSoLessReachesThePad() {
+        double[] none = {0}, steam = {0};
+        double dry = padHeat(false, none), wet = padHeat(true, steam);
+        System.out.printf("DELUGE pad wall heat dry %.1f kW, with deluge %.1f kW, steam %.1f kg/s%n", dry / 1e3, wet / 1e3, steam[0]);
+        assertEquals(0, none[0], 1e-9);
+        assertTrue(steam[0] > 1, "the sprays make steam: " + steam[0]);
+        assertTrue(wet < 0.9 * dry, "the heat on the pad falls with a deluge: " + wet + " against " + dry);
+    }
+
+    @Test
+    void theWallJetOnAPadShearsTheSurfaceMostWhereItIsFastestAndFadesWithDistance() {
+        var d = new GasDomain(40, 16, 40);
+        d.follow(100.5, 200.5, 300.5, 0, -1, 0);
+        d.grid.setAmbient(1.225f);
+        int cx = (int) Math.floor(100.5) - d.originX(), cy = (int) Math.floor(200.5) - d.originY(), cz = (int) Math.floor(300.5) - d.originZ();
+        for (int x = 0; x < 40; x++) for (int z = 0; z < 40; z++) d.terrain[d.cell(x, cy - 4, z)] = 1;
+        d.terrainSampled();
+        fire(d, 100.5, 200.5, 300.5, 0, -1, 0, 60, 120);
+        double[] near = {0, 0}, far = {0, 0};
+        float[] peak = {0};
+        d.grid.forEachWallFaceShear((sx, sy, sz, nx, ny, nz, gauge, watts, area, shear) -> {
+            if (ny != 1 || sy != cy - 4) return;      // the top face of the pad
+            double r = Math.hypot(sx - cx, sz - cz);
+            if (r >= 2 && r <= 6) { near[0] += shear; near[1]++; }
+            if (r >= 14 && r <= 18) { far[0] += shear; far[1]++; }
+            peak[0] = Math.max(peak[0], shear);
+        });
+        double nearMean = near[0] / Math.max(1, near[1]), farMean = far[0] / Math.max(1, far[1]);
+        System.out.printf("SHEAR pad near %.2f Pa far %.3f Pa peak %.2f Pa%n", nearMean, farMean, peak[0]);
+        assertTrue(nearMean > 0.3, "the wall jet shears the pad near the plume by pascals: " + nearMean);
+        assertTrue(farMean < 0.5 * nearMean, "and much less far out: " + farMean + " against " + nearMean);
+        assertTrue(peak[0] < 5000, "and the numbers are finite and sane: " + peak[0]);
+    }
+
+    /** A jet down onto a flat pad or onto a 45 degree staircase that falls away to +x: what the cushion under the nozzle is and how much gas leaves sideways. */
+    private static double[] deflect(boolean ramp, boolean wall) {
+        var d = new GasDomain(40, 16, 40);
+        d.follow(100.5, 200.5, 300.5, 0, -1, 0);
+        d.grid.setAmbient(1.225f);
+        int cx = (int) Math.floor(100.5) - d.originX(), cy = (int) Math.floor(200.5) - d.originY(), cz = (int) Math.floor(300.5) - d.originZ();
+        int floor = cy - 4;
+        for (int x = 0; x < 40; x++) for (int z = 0; z < 40; z++) {
+            int top = floor;
+            if (ramp && x > cx) top = floor - (x - cx);               // falls one block per block: 45 degrees
+            if (wall && x < cx - 1) top = floor + 6;                   // a bank on the other side
+            for (int y = Math.max(0, top - 3); y <= top; y++) d.terrain[d.cell(x, y, z)] = 1;
+        }
+        d.terrainSampled();
+        double outlet = 0, peak = 0, flux = 0; int n = 0;
+        for (int i = 0; i < 80; i++) {
+            d.commitSolids();
+            d.inject(100.5, 200.5, 300.5, 0, -1, 0, 0.42, 120, 3000, 2000, DT);
+            d.step(DT);
+            if (i >= 40) {
+                outlet += d.gaugeAt(100.5, 200.5, 300.5);
+                float[] p = {0};
+                d.grid.forEachWallFace((sx, sy, sz, nx, ny, nz, gauge, watts, area) -> p[0] = Math.max(p[0], gauge));
+                peak += p[0];
+                // mass flux, kg/s, through the plane six cells to +x of the axis
+                double through = 0;
+                float[] v = new float[3];
+                for (int y = 0; y < 16; y++) for (int z = 0; z < 40; z++) {
+                    int x = cx + 6;
+                    if (d.grid.isSolid(x, y, z)) continue;
+                    d.grid.velocity(x, y, z, v);
+                    through += Math.max(0, v[0]) * d.grid.density(x, y, z);
+                }
+                flux += through;
+                n++;
+            }
+        }
+        return new double[]{outlet / n, peak / n, flux / n};
+    }
+
+    @Test
+    void measureADeflectorRampAgainstAFlatPad() {
+        double[] flat = deflect(false, false), ramp = deflect(true, false), bank = deflect(true, true);
+        System.out.printf("DEFLECT flat: outlet %.0f Pa, peak wall %.0f Pa, flux to +x %.1f kg/s%n", flat[0], flat[1], flat[2]);
+        System.out.printf("DEFLECT ramp: outlet %.0f Pa, peak wall %.0f Pa, flux to +x %.1f kg/s%n", ramp[0], ramp[1], ramp[2]);
+        System.out.printf("DEFLECT ramp with a bank behind: outlet %.0f Pa, peak wall %.0f Pa, flux to +x %.1f kg/s%n", bank[0], bank[1], bank[2]);
+        assertTrue(ramp[1] < 1.0e6 && flat[1] < 1.0e6, "pressures stay sane");
+    }
+
+    /** A jet down into a trench 3 wide and 8 deep that is open at +x only: with a flat bottom, or with a deflector that slopes the bottom up behind the jet. */
+    private static double[] trench(boolean deflector, int width) {
+        var d = new GasDomain(48, 24, 48);
+        d.follow(100.5, 200.5, 300.5, 0, -1, 0);
+        d.grid.setAmbient(1.225f);
+        int cx = (int) Math.floor(100.5) - d.originX(), cy = (int) Math.floor(200.5) - d.originY(), cz = (int) Math.floor(300.5) - d.originZ();
+        int rim = cy - 2, bottom = rim - 8;
+        for (int x = 0; x < 48; x++) for (int z = 0; z < 48; z++) {
+            boolean inside = Math.abs(z - cz) <= width / 2 && x >= cx - 3;          // the channel, closed at -x, open at +x
+            if (!inside) for (int y = 0; y <= rim; y++) d.terrain[d.cell(x, y, z)] = 1;     // the ground
+            else {
+                int floor = bottom;
+                if (deflector && x < cx + 5) floor = bottom + Math.max(0, Math.min(6, (cx + 5 - x)));   // a ramp that rises behind the jet
+                for (int y = 0; y <= floor; y++) d.terrain[d.cell(x, y, z)] = 1;
+            }
+        }
+        d.terrainSampled();
+        double outlet = 0, peak = 0, flux = 0; int n = 0;
+        for (int i = 0; i < 100; i++) {
+            d.commitSolids();
+            d.inject(100.5, 200.5, 300.5, 0, -1, 0, 0.42, 120, 3000, 2000, DT);
+            d.step(DT);
+            if (i >= 50) {
+                outlet += d.gaugeAt(100.5, 200.5, 300.5);
+                float[] p = {0};
+                d.grid.forEachWallFace((sx, sy, sz, nx, ny, nz, gauge, watts, area) -> p[0] = Math.max(p[0], gauge));
+                peak += p[0];
+                double through = 0;
+                float[] v = new float[3];
+                for (int y = 0; y < 24; y++) for (int z = 0; z < 48; z++) {
+                    int x = cx + 8;
+                    if (d.grid.isSolid(x, y, z)) continue;
+                    d.grid.velocity(x, y, z, v);
+                    through += Math.max(0, v[0]) * d.grid.density(x, y, z);
+                }
+                flux += through;
+                n++;
+            }
+        }
+        return new double[]{outlet / n, peak / n, flux / n};
+    }
+
+    @Test
+    void measureADeflectorInATrenchAgainstAFlatBottom() {
+        for (int width : new int[]{3, 7}) {
+            double[] flat = trench(false, width), deflector = trench(true, width);
+            System.out.printf("TRENCH %d wide, flat bottom: nozzle %.0f Pa, peak wall %.0f Pa, flux out %.1f kg/s%n", width, flat[0], flat[1], flat[2]);
+            System.out.printf("TRENCH %d wide, deflector:   nozzle %.0f Pa, peak wall %.0f Pa, flux out %.1f kg/s%n", width, deflector[0], deflector[1], deflector[2]);
+        }
+    }
 }

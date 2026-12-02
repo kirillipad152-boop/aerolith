@@ -38,7 +38,12 @@ public record GasSample(Status status, double outletGaugePascals, double peakGau
 
     /**
      * The load on one block face-set. For a craft, {@code block} is the block's craft-local offset and {@code craft}
-     * is that craft; for terrain {@code craft} is null and {@code block} is the world position.
+     * is that craft; for terrain {@code craft} is null and {@code block} is the world position. {@code shearPascals} is the
+     * highest shear stress of the gas running along the block's faces: what tears loose soil and sand away.
      */
-    public record WallLoad(@Nullable CraftHandle craft, BlockPos block, Vec3 forceNewtons, double heatWatts) {}
+    public record WallLoad(@Nullable CraftHandle craft, BlockPos block, Vec3 forceNewtons, double heatWatts, double shearPascals) {
+        public WallLoad(@Nullable CraftHandle craft, BlockPos block, Vec3 forceNewtons, double heatWatts) {
+            this(craft, block, forceNewtons, heatWatts, 0);
+        }
+    }
 }

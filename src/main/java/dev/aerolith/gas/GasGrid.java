@@ -176,6 +176,21 @@ public final class GasGrid implements AutoCloseable {
      * Adds gas to one cell over {@code seconds}: {@code massFlow} kg/s leaving at {@code (vx, vy, vz)} m/s with
      * {@code temperatureExcess} kelvin above ambient. The velocity is capped at the grid's maximum speed.
      */
+    /**
+     * Sprays water into cells for the coming step: {@code kgPerSecond[i]} into cell {@code xyz[3i..3i+2]}. In a cell with hot
+     * gas it evaporates, taking {@code 2.26 MJ/kg + 0.33 MJ/kg} from the gas and leaving steam (mass and smoke) behind;
+     * where the gas is not hotter than the steam, or has run out of heat, the rest of the water is lost.
+     */
+    public void addWater(int[] xyz, double[] kgPerSecond, int count) {
+        if (count > 0) NativeGas.addWaterBatch(handle, xyz, kgPerSecond, count);
+    }
+
+    /** Steam made in the last step, kg/s. */
+    public double steamKgPerSecond() { return NativeGas.steamRate(handle); }
+
+    /** Heat the last step's evaporation took from the gas, W. */
+    public double latentWatts() { return NativeGas.latentWatts(handle); }
+
     public void inject(int x, int y, int z, double massFlow, double vx, double vy, double vz,
                        double temperatureExcess, double fumeFraction, double seconds) {
         NativeGas.inject(handle, x, y, z, massFlow, vx, vy, vz, temperatureExcess, fumeFraction, seconds);
@@ -255,16 +270,25 @@ public final class GasGrid implements AutoCloseable {
      * Visits every face where gas touches a solid. The pressure load on the solid is {@code gauge * area} along
      * {@code -normal}. Heat uses a Stanton number on the flow speed along the wall, with a floor for still gas.
      */
+    /** As {@link WallVisitor}, with the shear stress of the gas running along the wall, Pa. */
+    public interface ShearVisitor {
+        void face(int sx, int sy, int sz, int nx, int ny, int nz, float gauge, float heatWatts, float area, float shearPascals);
+    }
+
     public void forEachWallFace(WallVisitor visitor) {
+        forEachWallFaceShear((sx, sy, sz, nx, ny, nz, gauge, watts, area, shear) -> visitor.face(sx, sy, sz, nx, ny, nz, gauge, watts, area));
+    }
+
+    public void forEachWallFaceShear(ShearVisitor visitor) {
         double[] flat = NativeGas.collectWallFaces(handle, 0f, 0f);
         float area = h * h;
-        for (int i = 0; i < flat.length; i += 6) {
+        for (int i = 0; i < flat.length; i += 7) {
             int cell = (int) flat[i];
             int sx = cell % nx;
             int sy = (cell / nx) % ny;
             int sz = cell / (nx * ny);
             visitor.face(sx, sy, sz, (int) flat[i + 1], (int) flat[i + 2], (int) flat[i + 3],
-                    (float) flat[i + 4], (float) flat[i + 5], area);
+                    (float) flat[i + 4], (float) flat[i + 5], area, (float) flat[i + 6]);
         }
     }
 

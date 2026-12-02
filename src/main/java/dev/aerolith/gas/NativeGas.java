@@ -54,6 +54,10 @@ public final class NativeGas {
     static native float fume(long handle, int x, int y, int z);
     static native void velocity(long handle, int x, int y, int z, float[] out);
 
+    static native void addWaterBatch(long handle, int[] xyz, double[] kgPerSecond, int count);
+    static native double steamRate(long handle);
+    static native double latentWatts(long handle);
+
     static native double excessMass(long handle);
     static native double totalMass(long handle);
     static native float peakGaugePressure(long handle);

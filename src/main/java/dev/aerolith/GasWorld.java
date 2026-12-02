@@ -86,6 +86,12 @@ final class GasWorld {
     private double lastTickMillis;
     private double mainMillis, lastMainMillis;
     private int lastTickSkipped;
+    /** Water sprays that have asked, by the caller's key; each is kept while it keeps asking. */
+    private final Map<Object, Spray> sprays = new HashMap<>();
+    private double steamNow, latentNow, waterNow, lastSteam, lastLatent, lastWater;
+
+    /** A deluge nozzle: where, which way, how much water, how wide and how far. */
+    private record Spray(Vec3 position, Vec3 axis, double kgPerSecond, double halfAngle, double range, long tick) {}
 
     /** One nozzle that has asked. Fields are server-thread only; {@code trapped} belongs to whoever holds the group's domain. */
     private static final class Member {
@@ -126,6 +132,7 @@ final class GasWorld {
 
     /** What a step gives back, in the order of its jobs. */
     private record Result(List<Job> jobs, double[] outlet, double[] trapped, double peak, int active, double millis,
+            double steamKgPerSecond, double latentWatts, double waterKgPerSecond,
             List<List<GasSample.WallLoad>> walls) {}
 
     private GasWorld(ServerLevel level) { this.level = level; }
@@ -143,16 +150,39 @@ final class GasWorld {
         }
     }
 
-    record Stats(int nozzles, int groups, double workerMillisLastTick, double mainMillisLastTick, double budgetMillis, int skippedLastTick) {}
+    record Stats(int nozzles, int groups, double workerMillisLastTick, double mainMillisLastTick, double budgetMillis, int skippedLastTick,
+            double steamKgPerSecond, double latentWatts, double waterKgPerSecond) {}
 
     Stats stats() {
-        return new Stats(members.size(), groups.size(), lastTickMillis, lastMainMillis, budgetMillis, lastTickSkipped);
+        return new Stats(members.size(), groups.size(), lastTickMillis, lastMainMillis, budgetMillis, lastTickSkipped, lastSteam, lastLatent, lastWater);
     }
 
     void forget(Object key) {
         Member m = members.remove(key);
         if (m != null && m.group != null) m.group.members.remove(m);
     }
+
+    /**
+     * Notes a water spray for this tick: a deluge nozzle at {@code position} aiming along {@code direction}. It acts on the
+     * gas of the box it points into, while that box has firing nozzles; it is kept for a few ticks after the last call.
+     */
+    void spray(Object key, Vec3 position, Vec3 direction, double kgPerSecond, double halfAngleRadians, double rangeMeters) {
+        if (!level.getServer().isSameThread()) throw new IllegalStateException("Spray water on the server thread");
+        double len = direction.length();
+        if (!(len > 1e-9) || !Double.isFinite(len) || !Double.isFinite(kgPerSecond) || !Double.isFinite(halfAngleRadians)
+                || !Double.isFinite(rangeMeters) || Math.abs(position.x) > 30_000_000 || Math.abs(position.y) > 30_000_000
+                || Math.abs(position.z) > 30_000_000) {
+            throw new IllegalArgumentException("A water spray needs a finite position, a direction, a flow, an angle and a range");
+        }
+        if (kgPerSecond <= 0) {
+            sprays.remove(key);
+            return;
+        }
+        sprays.put(key, new Spray(position, direction.scale(1 / len), Math.min(kgPerSecond, 100_000), halfAngleRadians,
+                Math.clamp(rangeMeters, 1, 64), level.getGameTime()));
+    }
+
+    void stopSpray(Object key) { sprays.remove(key); }
 
     /** Notes the nozzle's jet for this tick and returns the latest finished result for it. Server thread only. */
     GasSample simulate(CraftEntity source, Object key, ExhaustJet jet) {
@@ -190,6 +220,7 @@ final class GasWorld {
         rollBudget(tick);
         if (members.isEmpty() && groups.isEmpty()) return;
         long began = System.nanoTime();
+        sprays.values().removeIf(s -> tick - s.tick > MEMBER_TTL);
         var gone = new ArrayList<Member>();
         for (Member m : members.values()) if (tick - m.tick > MEMBER_TTL) gone.add(m);
         for (Member m : gone) forget(m.key);
@@ -353,6 +384,14 @@ final class GasWorld {
 
         var jobs = new ArrayList<Job>(n);
         for (Member m : active) jobs.add(job(domain, m));
+        var waters = new ArrayList<Spray>();
+        for (Spray sp : sprays.values()) {
+            if (tick - sp.tick > TICKS_PER_STEP) continue;
+            double cx2 = Math.clamp(sp.position.x, domain.originX(), domain.originX() + domain.nx);
+            double cy2 = Math.clamp(sp.position.y, domain.originY(), domain.originY() + domain.ny);
+            double cz2 = Math.clamp(sp.position.z, domain.originZ(), domain.originZ() + domain.nz);
+            if (sp.position.distanceToSqr(cx2, cy2, cz2) <= sp.range * sp.range) waters.add(sp);
+        }
         final double dt = seconds;
         final boolean snapshotWanted = GasTelemetry.wanted;
         final GasSample.Status status = group.incomplete ? GasSample.Status.TERRAIN_INCOMPLETE : GasSample.Status.COMPLETE;
@@ -382,7 +421,13 @@ final class GasWorld {
                     domain.inject(j.sx, j.sy, j.sz, j.ax, j.ay, j.az, j.radius, j.massFlow, j.speed, j.excess, dt);
                 }
             }
+            double waterFlow = 0;
+            for (Spray sp : waters) {
+                if (domain.sprayWater(sp.position.x, sp.position.y, sp.position.z, sp.axis.x, sp.axis.y, sp.axis.z,
+                        sp.kgPerSecond, sp.halfAngle, sp.range) > 0) waterFlow += sp.kgPerSecond;
+            }
             domain.step((float) dt);
+            double steam = domain.grid.steamKgPerSecond(), latent = domain.grid.latentWatts();
             var walls = collectWalls(domain, owners, jobs);
             double millis = (GasDomain.cpuNanos() - cpuBegan) / 1e6;
             Perf.end("gas", began);
@@ -394,7 +439,7 @@ final class GasWorld {
                 peak = Math.max(peak, trapped[i] * c * c);
             }
             if (snapshotWanted) group.snapshot = snapshot(domain, jobs, trapped, c);
-            return new Result(jobs, outlet, trapped, peak, domain.grid.cellsLastStep(), millis, walls);
+            return new Result(jobs, outlet, trapped, peak, domain.grid.cellsLastStep(), millis, steam, latent, waterFlow, walls);
         });
         group.steppedTick = tick;
         group.started = true;
@@ -425,6 +470,9 @@ final class GasWorld {
     /** Hands a finished step's numbers to the nozzles that were in it. */
     private void apply(Group group, Result r) {
         spentMillis += r.millis;
+        steamNow += r.steamKgPerSecond;
+        latentNow += r.latentWatts;
+        waterNow += r.waterKgPerSecond;
         var status = group.incomplete ? GasSample.Status.TERRAIN_INCOMPLETE : GasSample.Status.COMPLETE;
         for (int i = 0; i < r.jobs.size(); i++) {
             Member m = r.jobs.get(i).member;
@@ -506,6 +554,12 @@ final class GasWorld {
         lastMainMillis = mainMillis;
         mainMillis = 0;
         lastTickSkipped = skipped;
+        lastSteam = steamNow;
+        lastLatent = latentNow;
+        lastWater = waterNow;
+        steamNow = 0;
+        latentNow = 0;
+        waterNow = 0;
         budgetTick = tick;
         spentMillis = 0;
         queuedMillis = 0;
@@ -676,7 +730,7 @@ final class GasWorld {
     private record Key(int owner, long block) {}
 
     private static final class Load {
-        double fx, fy, fz, heat, px, py, pz;
+        double fx, fy, fz, heat, px, py, pz, shear;
         int faces;
     }
 
@@ -690,13 +744,13 @@ final class GasWorld {
         double area = (double) domain.grid.h * domain.grid.h;
         int nx = domain.nx, ny = domain.ny;
         int ox = domain.originX(), oy = domain.originY(), oz = domain.originZ();
-        for (int i = 0; i < faces.length; i += 6) {
+        for (int i = 0; i < faces.length; i += 7) {
             int cell = (int) faces[i];
             int sx = cell % nx;
             int sy = (cell / nx) % ny;
             int sz = cell / (nx * ny);
             double fnx = faces[i + 1], fny = faces[i + 2], fnz = faces[i + 3];
-            double gauge = faces[i + 4], watts = faces[i + 5];
+            double gauge = faces[i + 4], watts = faces[i + 5], shear = faces[i + 6];
             int owner = domain.craft[cell] != 0 ? domain.owner[cell] : 0;
             long block = owner == 0 ? BlockPos.asLong(ox + sx, oy + sy, oz + sz) : domain.block[cell];
             var load = loads.computeIfAbsent(new Key(owner, block), k -> new Load());
@@ -706,6 +760,7 @@ final class GasWorld {
             load.fy -= fny * force;
             load.fz -= fnz * force;
             load.heat += watts;
+            load.shear = Math.max(load.shear, shear);
             load.px += ox + sx + 0.5;
             load.py += oy + sy + 0.5;
             load.pz += oz + sz + 0.5;
@@ -731,7 +786,7 @@ final class GasWorld {
                 if (d < best) { best = d; nearest = i; }
             }
             // A craft's force is in world space: it acts on the craft wherever it is pointing.
-            per.get(nearest).add(new GasSample.WallLoad(handle, BlockPos.of(e.getKey().block), new Vec3(l.fx, l.fy, l.fz), l.heat));
+            per.get(nearest).add(new GasSample.WallLoad(handle, BlockPos.of(e.getKey().block), new Vec3(l.fx, l.fy, l.fz), l.heat, l.shear));
         }
         for (var list : per) {
             list.sort((a, b) -> Double.compare(b.forceNewtons().lengthSqr() + b.heatWatts() * b.heatWatts(),

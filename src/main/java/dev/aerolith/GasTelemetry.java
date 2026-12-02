@@ -65,10 +65,11 @@ final class GasTelemetry {
             ServerPlayer player = server.getPlayerList().getPlayer(id);
             if (player == null || player.connection == null || !player.connection.hasChannel(Frame.TYPE)) continue;
             var world = GasWorld.peek(player.level());
-            var stats = world == null ? new GasWorld.Stats(0, 0, 0, 0, GasWorld.budgetMillis, 0) : world.stats();
+            var stats = world == null ? new GasWorld.Stats(0, 0, 0, 0, GasWorld.budgetMillis, 0, 0, 0, 0) : world.stats();
             List<View> views = world == null ? List.of() : world.views(player.position(), RANGE);
             PacketDistributor.sendToPlayer(player, new Frame(stats.nozzles(), stats.groups(), (float) stats.workerMillisLastTick(),
-                    (float) stats.mainMillisLastTick(), (float) stats.budgetMillis(), stats.skippedLastTick(), views));
+                    (float) stats.mainMillisLastTick(), (float) stats.budgetMillis(), stats.skippedLastTick(), (float) stats.waterKgPerSecond(),
+                    (float) stats.steamKgPerSecond(), (float) stats.latentWatts(), views));
         }
     }
 
@@ -132,13 +133,15 @@ final class GasTelemetry {
         @Override public Type<Request> type() { return TYPE; }
     }
 
-    record Frame(int nozzles, int groups, float workerMillis, float mainMillis, float budgetMillis, int skipped, List<View> views)
+    record Frame(int nozzles, int groups, float workerMillis, float mainMillis, float budgetMillis, int skipped, float waterKgPerSecond,
+            float steamKgPerSecond, float latentWatts, List<View> views)
             implements CustomPacketPayload {
         static final Type<Frame> TYPE = new Type<>(Identifier.fromNamespaceAndPath(Aerolith.ID, "gas_frame"));
         static final StreamCodec<ByteBuf, Frame> CODEC = StreamCodec.ofMember(Frame::write, Frame::read);
 
         private void write(ByteBuf b) {
             b.writeShort(nozzles).writeShort(groups).writeFloat(workerMillis).writeFloat(mainMillis).writeFloat(budgetMillis).writeShort(skipped);
+            b.writeFloat(waterKgPerSecond).writeFloat(steamKgPerSecond).writeFloat(latentWatts);
             b.writeByte(views.size());
             for (var v : views) v.write(b);
         }
@@ -147,10 +150,11 @@ final class GasTelemetry {
             int nozzles = b.readUnsignedShort(), groups = b.readUnsignedShort();
             float worker = b.readFloat(), main = b.readFloat(), budget = b.readFloat();
             int skipped = b.readUnsignedShort();
+            float water = b.readFloat(), steam = b.readFloat(), latent = b.readFloat();
             int n = Math.min(b.readUnsignedByte(), MAX_DOMAINS);
             var views = new ArrayList<View>(n);
             for (int i = 0; i < n; i++) views.add(View.read(b));
-            return new Frame(nozzles, groups, worker, main, budget, skipped, views);
+            return new Frame(nozzles, groups, worker, main, budget, skipped, water, steam, latent, views);
         }
 
         @Override public Type<Frame> type() { return TYPE; }

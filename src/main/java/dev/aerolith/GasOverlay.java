@@ -159,6 +159,10 @@ final class GasOverlay {
         lines.add(Component.translatable("message.aerolith.gas_hud", frame.nozzles(), frame.groups(),
                 String.format(Locale.ROOT, "%.2f", frame.workerMillis()), String.format(Locale.ROOT, "%.2f", frame.mainMillis()),
                 String.format(Locale.ROOT, "%.1f", frame.budgetMillis()), frame.skipped()));
+        if (frame.waterKgPerSecond() > 0) {
+            lines.add(Component.translatable("message.aerolith.gas_water", String.format(Locale.ROOT, "%.0f", frame.waterKgPerSecond()),
+                    String.format(Locale.ROOT, "%.1f", frame.steamKgPerSecond()), String.format(Locale.ROOT, "%.1f", frame.latentWatts() / 1e6)));
+        }
         if (frame.views().isEmpty()) lines.add(Component.translatable("message.aerolith.gas_none"));
         int number = 0;
         for (var v : frame.views()) {

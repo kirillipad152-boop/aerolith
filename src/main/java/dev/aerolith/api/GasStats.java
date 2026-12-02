@@ -11,5 +11,9 @@ package dev.aerolith.api;
  *                                that is taken from the tick itself
  * @param budgetMillis            the limit set with {@link AerolithApi#setGasBudgetMillis}
  * @param skippedLastTick         how many groups were refused a step for lack of budget
+ * @param steamKgPerSecond        steam made by water sprays ({@link AerolithApi#sprayWater}) in the last steps, kg/s
+ * @param latentWatts             heat that evaporation took from the gas, W
+ * @param waterKgPerSecond        water the sprays put into boxes that had firing nozzles, kg/s
  */
-public record GasStats(int nozzles, int groups, double workerMillisLastTick, double mainMillisLastTick, double budgetMillis, int skippedLastTick) {}
+public record GasStats(int nozzles, int groups, double workerMillisLastTick, double mainMillisLastTick, double budgetMillis, int skippedLastTick,
+                       double steamKgPerSecond, double latentWatts, double waterKgPerSecond) {}

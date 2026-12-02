@@ -255,4 +255,74 @@ class GasGridTest {
                     "XZ symmetry at d=" + d + ": +x=" + hxPos + " +z=" + hzPos);
         }
     }
+
+    private static final double PER_KG = 2.26e6 + 4186.0 * 80.0, CP = 1400.0;
+
+    /** A small cloud of hot gas: nine cells fed 20 kg/s each at 2000 K above ambient for a second. */
+    private static GasGrid hotCloud() {
+        var grid = box(12);
+        for (int i = 0; i < 20; i++) {
+            for (int x = 5; x <= 7; x++) for (int z = 5; z <= 7; z++) grid.inject(x, 5, z, 20, 0, 0, 0, 2000, 1, DT);
+            grid.step(DT);
+        }
+        return grid;
+    }
+
+    private static double gasEnergy(GasGrid g) {
+        double e = 0;
+        for (int x = 0; x < 12; x++) for (int y = 0; y < 12; y++) for (int z = 0; z < 12; z++) e += g.density(x, y, z) * CP * g.heat(x, y, z);
+        return e;
+    }
+
+    private static void spray(GasGrid g, double kgPerSecondEach) {
+        int[] xyz = new int[3 * 27];
+        double[] each = new double[27];
+        int n = 0;
+        for (int x = 4; x <= 8; x++) for (int y = 4; y <= 6; y++) for (int z = 4; z <= 8 && n < 27; z++) {
+            if (n == 27) break;
+            xyz[n * 3] = x; xyz[n * 3 + 1] = y; xyz[n * 3 + 2] = z; each[n] = kgPerSecondEach; n++;
+        }
+        g.addWater(xyz, each, n);
+    }
+
+    @Test
+    void waterSprayedIntoHotGasTakesItsLatentHeatAndLeavesSteam() {
+        var dry = hotCloud();
+        var wet = hotCloud();
+        double energyBefore = gasEnergy(wet), massBefore = wet.totalMass();
+        spray(wet, 4);                    // 108 kg/s in all
+        wet.step(DT);
+        dry.step(DT);
+        double steam = wet.steamKgPerSecond();
+        assertTrue(steam > 5, "a cloud this hot evaporates much of 108 kg/s: " + steam);
+        assertEquals(steam * PER_KG, wet.latentWatts(), wet.latentWatts() * 1e-4, "the heat taken is the latent heat of what evaporated");
+        // The gas that is left holds the heat the dry cloud holds, less what evaporation took, plus the steam's own warmth.
+        double took = (gasEnergy(dry) - gasEnergy(wet)) / DT;
+        double expected = steam * (PER_KG - CP * 80);
+        assertEquals(expected, took, 0.08 * expected, "energy balance: " + took + " W gone from the gas against " + expected + " W expected");
+        assertEquals(steam * DT, wet.totalMass() - dry.totalMass(), steam * DT * 0.02 + 1e-3, "the steam adds its mass");
+        assertTrue(energyBefore > 0 && wet.totalMass() > massBefore);
+    }
+
+    @Test
+    void waterInColdAirDoesNothing() {
+        var grid = box(12);
+        double mass = grid.totalMass();
+        spray(grid, 50);
+        run(grid, 5);
+        assertEquals(0, grid.steamKgPerSecond(), 1e-9);
+        assertEquals(mass, grid.totalMass(), mass * 1e-6, "water that finds nothing to cool is lost, not added to the gas");
+    }
+
+    @Test
+    void evaporationCoolsTheGasOnlyDownToTheTemperatureOfSteam() {
+        var grid = hotCloud();
+        spray(grid, 1000);                // far more water than the gas can evaporate
+        grid.step(DT);
+        for (int x = 4; x <= 8; x++) for (int y = 4; y <= 6; y++) for (int z = 4; z <= 8; z++) {
+            assertTrue(grid.heat(x, y, z) >= 79.0f, "no cell is cooled below the steam temperature (80 K above ambient): " + grid.heat(x, y, z));
+        }
+        assertTrue(grid.steamKgPerSecond() > 0);
+        assertTrue(grid.steamKgPerSecond() * DT < 27 * 1000 * DT, "and not all of that water evaporates");
+    }
 }
