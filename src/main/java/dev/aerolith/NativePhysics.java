@@ -15,14 +15,18 @@ final class NativePhysics {
     // A box adds half extents, friction and restitution to its local center; -1 friction consumes its grid (X fastest, then Y, Z).
     // A mass adds half extents and density to its own; masses have no shape to collide with.
     static long addBody(long world, double[] state, double[] boxes, double[] frictionCells, double[] masses, double[] surfaces) {
-        return addBodyWithCavities(world, state, boxes, frictionCells, masses, surfaces, NO_CAVITIES);
+        return addBodyWithCavities(world, state, boxes, frictionCells, masses, NO_MASSES, surfaces, NO_CAVITIES);
     }
 
     private static final double[] NO_CAVITIES = {};
+    private static final double[] NO_MASSES = {};
     static final long[] NO_WATCHES = {};
 
+    // {@code extra} is mass added on top of {@code masses}, as for {@link #setExtraMass}; the pose and velocity are those of the total.
     static native long addBodyWithCavities(long world, double[] state, double[] boxes, double[] frictionCells,
-            double[] masses, double[] surfaces, double[] cavities);
+            double[] masses, double[] extra, double[] surfaces, double[] cavities);
+    /** Sets the mass added on top of the hull's own: records of center, half extents and density, none to remove it. */
+    static native void setExtraMass(long world, long body, double[] masses);
     static native void removeBody(long world, long body);
     static native void setActive(long world, long body, boolean active);
     // Gravity model tag, vector (acceleration or planet centre), radius, surface gravity, density, altitude, scale, water density.

@@ -481,6 +481,7 @@ final class CraftEditing {
         Plots.write(plot, origin, moved);
         for (Plots.Moved block : moved) Plots.erase(plot, parent.plotPos(block.offset()));
         fragment.start(parent.position(), parent.ownerId(), id, origin, chunks);
+        fragment.inheritExtraMass(parent, group);
         fragment.inheritMotion(parent);
         if (!level.addFreshEntity(fragment)) {
             fragment.dissolve();

@@ -46,7 +46,32 @@ public interface CraftHandle {
 
     double spin();
 
+    /** Total mass in kg: the blocks and everything put into them with {@link #setAdditionalMass}. */
     double mass();
+
+    /** Mass of the blocks alone, in kg. */
+    double blockMass();
+
+    /** Mass that has been put into blocks with {@link #setAdditionalMass}, in kg. */
+    double additionalMass();
+
+    /** Mass put into the block at {@code localOffset}, in kg; zero if none. */
+    double additionalMass(BlockPos localOffset);
+
+    /**
+     * Puts {@code kilograms} of extra mass into the solid block at {@code localOffset}, spread over its cell (server-only):
+     * for fuel, cargo or ballast that comes and goes while the craft flies. Zero removes it. The center of mass, mass and
+     * inertia follow at once without rebuilding the hull, the craft does not jump, and every point of it keeps its velocity.
+     * Returns false and changes nothing if the block is not a solid block of this craft or the amount is not between 0 and
+     * 100,000 kg. The added mass is saved with the craft, goes with the block when it is removed, and stays with the
+     * blocks of a piece that breaks off. Each call takes tens of microseconds (measured: 22 us on a 216-block
+     * craft, 37 us on a 13,824-block one), so change it a few times a second, not per block per tick; to change many blocks
+     * at once use {@link #setAdditionalMasses}.
+     */
+    boolean setAdditionalMass(BlockPos localOffset, double kilograms);
+
+    /** Replaces all the added mass in one step: blocks named get their amount, all others none (server-only). Same limits. */
+    boolean setAdditionalMasses(java.util.Map<BlockPos, Double> kilogramsByBlock);
 
     double boundingRadius();
 

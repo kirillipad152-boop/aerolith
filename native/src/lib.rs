@@ -264,6 +264,8 @@ struct Craft {
     max_speed: f64,
     /// The safety limit of its spin: no corner faster than `DEFAULT_SPEED` from rotation alone.
     max_spin: f64,
+    /// The mass of the hull's own parts, as it was built; mass added later is combined with it.
+    dry_mass: MassProperties,
     /// Forces during the coming tick and where they act: what stands on the craft.
     loads: Vec<(Vec3, Pos)>,
     /// Whether it was awake at any point of the tick being simulated.
@@ -361,10 +363,11 @@ impl World {
         masses: &[f64],
         surfaces: &[f64],
     ) -> Result<()> {
-        self.add_body_with_cavities(id, state, boxes, friction_cells, masses, surfaces, &[])
+        self.add_body_with_cavities(id, state, boxes, friction_cells, masses, &[], surfaces, &[])
     }
 
-    /// Like [`Self::add_body`], plus sealed interior air cavity prisms (`cx, cy, cz, hx, hy, hz`).
+    /// Like [`Self::add_body`], plus mass added to the hull's own (`extra`, see [`Self::set_extra_mass`]) and sealed
+    /// interior air cavity prisms (`cx, cy, cz, hx, hy, hz`).
     fn add_body_with_cavities(
         &mut self,
         id: i64,
@@ -372,6 +375,7 @@ impl World {
         boxes: &[f64],
         mut friction_cells: &[f64],
         masses: &[f64],
+        extra: &[f64],
         surfaces: &[f64],
         cavities: &[f64],
     ) -> Result<()> {
@@ -431,7 +435,13 @@ impl World {
             .iter()
             .map(|c| BoxShape::parse(c, MAX_LOCAL_COORD, MAX_LOCAL_COORD))
             .collect::<Result<_>>()?;
-        let mass = mass_properties(records::<7>(masses, MAX_PARTS)?)?;
+        let dry_mass = mass_properties(records::<7>(masses, MAX_PARTS)?)?;
+        let extra = records::<7>(extra, MAX_PARTS)?;
+        let mass = if extra.is_empty() {
+            dry_mass
+        } else {
+            dry_mass + mass_properties(extra)?
+        };
         let surfaces: Vec<_> = records::<8>(surfaces, MAX_SURFACES)?
             .iter()
             .map(Surface::parse)
@@ -462,22 +472,15 @@ impl World {
         }
         let body = &mut self.bodies[handle];
         body.recompute_mass_properties_from_colliders(&self.colliders);
-        let com = body.local_center_of_mass();
-        let mut thrusters = Vec::new();
-        let mut thrust_leverage = 0.;
-        for (i, surface) in surfaces.iter().enumerate() {
-            if matches!(surface.kind, SurfaceKind::Thrust) {
-                thrusters.push(i);
-                thrust_leverage += (surface.point - com).norm() * surface.magnitude;
-            }
-        }
-        let radius = boxes
+        let com = *body.local_center_of_mass();
+        let thrusters: Vec<usize> = surfaces
             .iter()
-            .chain(cavity_boxes.iter())
-            .map(|b| (b.center - com).norm() + b.half.norm())
-            .chain(surfaces.iter().map(|s| (s.point - com).norm()))
-            .fold(0.0, f64::max);
-        let max_spin = MAX_SPIN.min(DEFAULT_SPEED / radius);
+            .enumerate()
+            .filter(|(_, s)| matches!(s.kind, SurfaceKind::Thrust))
+            .map(|(i, _)| i)
+            .collect();
+        let (thrust_leverage, radius, max_spin) =
+            com_geometry(&boxes, &cavity_boxes, &surfaces, &com);
         body.set_angvel(limit(vec3(&state[10..]), max_spin), true);
         let thin = boxes.iter().map(|b| b.half.min()).fold(f64::MAX, f64::min);
         self.dirty = true;
@@ -502,7 +505,44 @@ impl World {
             flaps: 0.0,
             angular_target: Vec3::zeros(),
             thrust_leverage,
+            dry_mass,
         });
+        Ok(())
+    }
+
+    /// Sets the mass added to a body on top of its own: records of center, half extents and density, as for the parts of
+    /// `add_body`, none to remove it all. The body keeps its pose and the velocity of every point of it, as when blocks are
+    /// added to a moving craft; only the center of mass, the mass and the inertia change. The colliders are untouched, and the
+    /// hull's own mass is not added up again: only its colliders and surfaces are walked, to refresh the reach and the
+    /// engines' lever (tens of microseconds for a hull of thousands of blocks).
+    fn set_extra_mass(&mut self, id: i64, extra: &[f64]) -> Result<()> {
+        let extra = records::<7>(extra, MAX_PARTS)?;
+        let extra = if extra.is_empty() {
+            None
+        } else {
+            Some(mass_properties(extra)?)
+        };
+        let craft = self
+            .crafts
+            .get_mut(&id)
+            .ok_or(Fault::Argument("unknown body handle"))?;
+        let total = extra.map_or(craft.dry_mass, |extra| craft.dry_mass + extra);
+        let body = &mut self.bodies[craft.handle];
+        let before = *body.local_center_of_mass();
+        body.set_additional_mass_properties(total, false);
+        body.recompute_mass_properties_from_colliders(&self.colliders);
+        let after = *body.local_center_of_mass();
+        let shift = body.rotation() * (after.coords - before.coords);
+        match &mut craft.frozen {
+            Some(vels) => vels.linvel += vels.angvel.cross(&shift),
+            None => {
+                let velocity = *body.linvel() + body.angvel().cross(&shift);
+                body.set_linvel(limit(velocity, craft.max_speed), false);
+            }
+        }
+        (craft.thrust_leverage, craft.radius, craft.max_spin) =
+            com_geometry(&craft.boxes, &craft.cavity_boxes, &craft.surfaces, &after);
+        self.dirty = true;
         Ok(())
     }
 
@@ -1119,6 +1159,28 @@ fn finish_motion(
         );
     }
     Ok(())
+}
+
+/// What depends on where the center of mass is: the engines' lever, how far the hull reaches, and the spin at which no
+/// corner moves faster than the speed limit.
+fn com_geometry(
+    boxes: &[BoxShape],
+    cavity_boxes: &[BoxShape],
+    surfaces: &[Surface],
+    com: &Pos,
+) -> (f64, f64, f64) {
+    let thrust_leverage = surfaces
+        .iter()
+        .filter(|s| matches!(s.kind, SurfaceKind::Thrust))
+        .map(|s| (s.point - com).norm() * s.magnitude)
+        .sum();
+    let radius = boxes
+        .iter()
+        .chain(cavity_boxes.iter())
+        .map(|b| (b.center - com).norm() + b.half.norm())
+        .chain(surfaces.iter().map(|s| (s.point - com).norm()))
+        .fold(0.0, f64::max);
+    (thrust_leverage, radius, MAX_SPIN.min(DEFAULT_SPEED / radius))
 }
 
 fn mass_properties(boxes: &[[f64; 7]]) -> Result<MassProperties> {

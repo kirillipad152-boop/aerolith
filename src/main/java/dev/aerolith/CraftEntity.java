@@ -4,6 +4,7 @@ import static dev.aerolith.api.CraftHandle.DEFAULT_FLIGHT_SPEED;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -87,6 +88,15 @@ public final class CraftEntity extends Entity {
     private final Quaternionf previousRotation = new Quaternionf();
     private final Quaternionf viewRotation = new Quaternionf();
     private Hull hull;
+    /**
+     * Mass that add-ons put into blocks (propellant, cargo): kilograms per block cell, by offset. It is not part of the
+     * hull. A block that is removed takes what it held with it, and a piece that breaks off keeps what its blocks held.
+     */
+    private final it.unimi.dsi.fastutil.longs.Long2DoubleOpenHashMap extraMass = new it.unimi.dsi.fastutil.longs.Long2DoubleOpenHashMap();
+    private double extraKg;
+    private Vec3 extraMoment = Vec3.ZERO;
+    /** Most one block cell can hold: the engine's limit on a density, for a cell of one cubic metre. */
+    static final double MAX_EXTRA_KG_PER_BLOCK = 100_000.0;
     private CraftSections sections;
     private HullCollisions.Pose collisionPose;
     private UUID owner;
@@ -457,12 +467,14 @@ public final class CraftEntity extends Entity {
         Hull next = new Hull(blocks, fluids);
         Perf.end("server.settle.hull", begun);
         updateBounds(blocks);
-        Vec3 shift = Hull.rotate(motionRotation(), next.localCom.subtract(hull.localCom));
+        Vec3 before = localCom();
+        hull = next;
+        retainExtraMass(blocks);
+        Vec3 shift = Hull.rotate(motionRotation(), localCom().subtract(before));
         Vec3 velocity = comVelocity().add(angularVelocity().cross(shift));
         motion[7] = velocity.x;
         motion[8] = velocity.y;
         motion[9] = velocity.z;
-        hull = next;
         reapplyPosition();
         if (level() instanceof ServerLevel server) {
             begun = Perf.begin();
@@ -585,6 +597,130 @@ public final class CraftEntity extends Entity {
 
     Hull hull() {
         return hull;
+    }
+
+    // ---- mass: the hull's own, and what add-ons have put into its blocks
+
+    /** The mass of the blocks and of everything put into them, kilograms. */
+    double mass() {
+        return hull == null ? 0.0 : hull.mass + extraKg;
+    }
+
+    /** The center of mass in craft coordinates, with the added mass. */
+    Vec3 localCom() {
+        if (extraKg == 0.0) return hull.localCom;
+        return hull.localCom.scale(hull.mass).add(extraMoment).scale(1.0 / (hull.mass + extraKg));
+    }
+
+    double extraMass() {
+        return extraKg;
+    }
+
+    double extraMass(BlockPos offset) {
+        return extraMass.get(offset.asLong());
+    }
+
+    /** The mass records of the added mass alone: each block's amount spread over its cell. Cheap whatever the hull's size. */
+    double[] extraParts() {
+        double[] out = new double[extraMass.size() * 7];
+        int i = 0;
+        for (var entry : extraMass.long2DoubleEntrySet()) {
+            BlockPos p = BlockPos.of(entry.getLongKey());
+            out[i++] = p.getX();
+            out[i++] = p.getY();
+            out[i++] = p.getZ();
+            out[i++] = 0.5;
+            out[i++] = 0.5;
+            out[i++] = 0.5;
+            out[i++] = entry.getDoubleValue();
+        }
+        return out;
+    }
+
+    /** Whether {@code offset} is a solid block of this craft, which is where mass may be put. */
+    private boolean holdsMass(BlockPos offset) {
+        BlockState state = cells.get(offset);
+        return state != null && !state.isAir() && !isFluid(state) && solid(state);
+    }
+
+    private static boolean validMass(double kg) {
+        return Double.isFinite(kg) && kg >= 0.0 && kg <= MAX_EXTRA_KG_PER_BLOCK;
+    }
+
+    private void refreshExtra() {
+        double kg = 0.0, x = 0.0, y = 0.0, z = 0.0;
+        for (var entry : extraMass.long2DoubleEntrySet()) {
+            BlockPos p = BlockPos.of(entry.getLongKey());
+            double m = entry.getDoubleValue();
+            kg += m;
+            x += m * p.getX();
+            y += m * p.getY();
+            z += m * p.getZ();
+        }
+        extraKg = kg;
+        extraMoment = new Vec3(x, y, z);
+    }
+
+    /**
+     * Replaces all the added mass at once: kilograms for the blocks named, zero everywhere else. Nothing changes if any entry
+     * is not a solid block of the craft or is not between 0 and {@link #MAX_EXTRA_KG_PER_BLOCK}. Server thread only.
+     */
+    boolean replaceExtraMass(Map<BlockPos, Double> masses) {
+        if (hull == null || isRemoved() || !(level() instanceof ServerLevel server)) return false;
+        var next = new it.unimi.dsi.fastutil.longs.Long2DoubleOpenHashMap();
+        for (var entry : masses.entrySet()) {
+            double kg = entry.getValue() == null ? Double.NaN : entry.getValue();
+            if (entry.getKey() == null || !validMass(kg) || !holdsMass(entry.getKey())) return false;
+            if (kg > 0.0) next.put(entry.getKey().asLong(), kg);
+        }
+        if (next.equals(extraMass)) return true;
+        Vec3 before = localCom();
+        extraMass.clear();
+        extraMass.putAll(next);
+        refreshExtra();
+        massChanged(server, before);
+        return true;
+    }
+
+    boolean setExtraMass(BlockPos offset, double kg) {
+        if (hull == null || isRemoved() || !(level() instanceof ServerLevel server)
+                || !validMass(kg) || !holdsMass(offset)) return false;
+        long key = offset.asLong();
+        if (extraMass.get(key) == kg) return true;
+        Vec3 before = localCom();
+        if (kg > 0.0) extraMass.put(key, kg);
+        else extraMass.remove(key);
+        refreshExtra();
+        massChanged(server, before);
+        return true;
+    }
+
+    /** The center of mass moved inside the craft: keep the velocity of every point of it, and tell the engine. */
+    private void massChanged(ServerLevel server, Vec3 before) {
+        Vec3 shift = Hull.rotate(motionRotation(), localCom().subtract(before));
+        Vec3 velocity = comVelocity().add(angularVelocity().cross(shift));
+        motion[7] = velocity.x;
+        motion[8] = velocity.y;
+        motion[9] = velocity.z;
+        WorldPhysics.of(server).updateMass(this);
+    }
+
+    /** Drops the added mass of blocks that are not solid blocks of the craft any more. */
+    private void retainExtraMass(Collection<CraftBlock> blocks) {
+        if (extraMass.isEmpty()) return;
+        var keep = new it.unimi.dsi.fastutil.longs.LongOpenHashSet(blocks.size());
+        for (CraftBlock block : blocks) if (solid(block.state())) keep.add(block.offset().asLong());
+        extraMass.keySet().removeIf(key -> !keep.contains(key));
+        refreshExtra();
+    }
+
+    /** A piece that broke off keeps the mass its blocks held. */
+    void inheritExtraMass(CraftEntity parent, Collection<CraftBlock> blocks) {
+        for (CraftBlock block : blocks) {
+            double kg = parent.extraMass.get(block.offset().asLong());
+            if (kg > 0.0 && holdsMass(block.offset())) extraMass.put(block.offset().asLong(), kg);
+        }
+        refreshExtra();
     }
 
     public Quaternionf orientation(float partialTick) {
@@ -938,7 +1074,7 @@ public final class CraftEntity extends Entity {
     }
 
     Vec3 worldCenterOfMass() {
-        return position().add(Hull.rotate(motionRotation(), hull.localCom));
+        return position().add(Hull.rotate(motionRotation(), localCom()));
     }
 
     double speed() {
@@ -969,6 +1105,12 @@ public final class CraftEntity extends Entity {
         if (anchored()) tag.putBoolean("Anchored", true);
         if (loadsChunks) tag.putBoolean("LoadsChunks", true);
         if (flightSpeedLimit != DEFAULT_FLIGHT_SPEED) tag.putDouble("FlightSpeedLimit", flightSpeedLimit);
+        if (!extraMass.isEmpty()) {
+            tag.putLongArray("ExtraMassBlocks", extraMass.keySet().toLongArray());
+            ListTag masses = new ListTag();
+            for (long key : extraMass.keySet()) masses.add(net.minecraft.nbt.DoubleTag.valueOf(extraMass.get(key)));
+            tag.put("ExtraMass", masses);
+        }
         if (owner != null) {
             tag.store("Owner", UUIDUtil.CODEC, owner);
         }
@@ -1002,7 +1144,7 @@ public final class CraftEntity extends Entity {
         if (plot == null) {
             unreadable = new CompoundTag();
             for (String key : List.of("Owner", "MotionSI", "Anchored", "LoadsChunks", "FlightSpeedLimit",
-                    "PlotId", "PlotOrigin", "PlotChunks", "Hull")) {
+                    "ExtraMassBlocks", "ExtraMass", "PlotId", "PlotOrigin", "PlotChunks", "Hull")) {
                 if (tag.contains(key)) unreadable.put(key, tag.get(key).copy());
             }
             Aerolith.LOG.warn("Cannot reach the plot dimension for Aerolith craft {}; keeping its saved data unchanged", getUUID());
@@ -1014,6 +1156,7 @@ public final class CraftEntity extends Entity {
             for (long key : tag.getLongArray("PlotChunks").orElseGet(() -> new long[0])) chunkKeys.add(key);
             loadCells();
             buildHull();
+            loadExtraMass(tag);
             refreshSavedFences = true;
         } else if (tag.get("Hull") instanceof ListTag legacy) {
             migrate(plot, legacy);
@@ -1021,6 +1164,18 @@ public final class CraftEntity extends Entity {
         if (hull == null) {
             Aerolith.LOG.warn("Aerolith craft {} at {} has no solid blocks in its plot", getUUID(), position());
         }
+    }
+
+    /** Puts back the mass add-ons had put into blocks; entries that no longer name a solid block are dropped. */
+    private void loadExtraMass(CompoundTag tag) {
+        long[] keys = tag.getLongArray("ExtraMassBlocks").orElseGet(() -> new long[0]);
+        ListTag masses = tag.getListOrEmpty("ExtraMass");
+        if (hull == null || keys.length != masses.size()) return;
+        for (int i = 0; i < keys.length; i++) {
+            double kg = masses.getDoubleOr(i, Double.NaN);
+            if (validMass(kg) && kg > 0.0 && holdsMass(BlockPos.of(keys[i]))) extraMass.put(keys[i], kg);
+        }
+        refreshExtra();
     }
 
     /** Crafts saved before plot storage kept their blocks in a list; they move into a plot the first time they load. */

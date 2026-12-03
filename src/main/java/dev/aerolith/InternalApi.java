@@ -233,7 +233,18 @@ public final class InternalApi {
         @Override public Vec3 angularVelocity() { return entity.angularVelocity(); }
         @Override public double speed() { return entity.speed(); }
         @Override public double spin() { return entity.spin(); }
-        @Override public double mass() { Hull h = entity.hull(); return h != null ? h.mass : 0.0; }
+        @Override public double mass() { return entity.mass(); }
+        @Override public double blockMass() { Hull h = entity.hull(); return h != null ? h.mass : 0.0; }
+        @Override public double additionalMass() { return entity.extraMass(); }
+        @Override public double additionalMass(BlockPos localOffset) { return entity.extraMass(localOffset); }
+
+        @Override public boolean setAdditionalMass(BlockPos localOffset, double kilograms) {
+            return entity.setExtraMass(localOffset, kilograms);
+        }
+
+        @Override public boolean setAdditionalMasses(Map<BlockPos, Double> kilogramsByBlock) {
+            return entity.replaceExtraMass(kilogramsByBlock);
+        }
         @Override public double boundingRadius() { Hull h = entity.hull(); return h != null ? h.radius : 0.0; }
         @Override public double sealedCavityVolume() { Hull h = entity.hull(); return h != null ? h.cavityVolume : 0.0; }
         @Override public AABB localBounds() { Hull h = entity.hull(); return h != null ? h.localBounds : new AABB(0, 0, 0, 0, 0, 0); }

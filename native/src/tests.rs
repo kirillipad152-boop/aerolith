@@ -2362,13 +2362,13 @@ fn sealed_cavity_buoyancy_floats_heavy_shell_without_interior_drag() {
     let mut sealed = World::default();
     sealed.water.replace(1, &water).unwrap();
     sealed
-        .add_body_with_cavities(1, &state(0.5, -2.0, 0.5), &boxes, &[], &masses, &[], &cavity)
+        .add_body_with_cavities(1, &state(0.5, -2.0, 0.5), &boxes, &[], &masses, &[], &[], &cavity)
         .unwrap();
 
     let mut breached = World::default();
     breached.water.replace(1, &water).unwrap();
     breached
-        .add_body_with_cavities(1, &state(0.5, -2.0, 0.5), &boxes, &[], &masses, &[], &[])
+        .add_body_with_cavities(1, &state(0.5, -2.0, 0.5), &boxes, &[], &masses, &[], &[], &[])
         .unwrap();
 
     let sealed_out = run(&mut sealed, 1, 180);
@@ -2455,4 +2455,205 @@ fn floating_light_rafts_damp_spin_and_settle_without_spinning_up() {
         spin < 0.08,
         "floating light raft failed to damp spin or spun up: spin={spin}"
     );
+}
+
+/// Two cubes of 100 and 300 kg side by side, the way the tests above build a compound body, with the mass parts given on their own.
+fn two_cubes(w: &mut World, id: i64, s: &[f64], masses: &[f64]) {
+    let shapes = [
+        [-1., 0., 0., 0.5, 0.5, 0.5, 0.7, 0.],
+        [1., 0., 0., 0.5, 0.5, 0.5, 0.7, 0.],
+    ]
+    .concat();
+    w.add_body(id, s, &shapes, &[], masses, &[]).unwrap();
+}
+
+const DRY: [f64; 14] = [
+    -1., 0., 0., 0.5, 0.5, 0.5, 100., 1., 0., 0., 0.5, 0.5, 0.5, 300.,
+];
+/// 200 kg spread over the cube at (0, 2, 1), which is a block of the craft with no collider of its own here.
+const EXTRA: [f64; 7] = [0., 2., 1., 0.5, 0.5, 0.5, 200.];
+
+fn inertia_of(w: &World, id: i64) -> Matrix<f64> {
+    w.bodies[w.crafts[&id].handle]
+        .mass_properties()
+        .local_mprops
+        .reconstruct_inertia_matrix()
+}
+
+#[test]
+fn replacing_the_mass_gives_the_body_that_would_have_been_built_that_way() {
+    let mut w = World::default();
+    let s = state(3., 50., -2.);
+    let loaded = [DRY.as_slice(), EXTRA.as_slice()].concat();
+    two_cubes(&mut w, 1, &s, &DRY);
+    two_cubes(&mut w, 2, &s, &loaded);
+    w.set_extra_mass(1, &EXTRA).unwrap();
+
+    let (a, b) = (&w.bodies[w.crafts[&1].handle], &w.bodies[w.crafts[&2].handle]);
+    near(a.mass(), 600., 1.0e-10);
+    near(a.mass(), b.mass(), 1.0e-10);
+    for i in 0..3 {
+        near(a.local_center_of_mass()[i], b.local_center_of_mass()[i], 1.0e-12);
+    }
+    let (ia, ib) = (inertia_of(&w, 1), inertia_of(&w, 2));
+    for i in 0..3 {
+        for j in 0..3 {
+            near(ia[(i, j)], ib[(i, j)], 1.0e-9);
+        }
+    }
+    let (x, y) = (&w.crafts[&1], &w.crafts[&2]);
+    near(x.radius, y.radius, 1.0e-12);
+    near(x.max_spin, y.max_spin, 1.0e-12);
+    near(x.thrust_leverage, y.thrust_leverage, 1.0e-12);
+
+    // Taking the extra mass away again restores the dry body exactly.
+    w.set_extra_mass(1, &[]).unwrap();
+    let mut dry = World::default();
+    two_cubes(&mut dry, 1, &s, &DRY);
+    near(w.bodies[w.crafts[&1].handle].mass(), 400., 1.0e-10);
+    for i in 0..3 {
+        near(
+            w.bodies[w.crafts[&1].handle].local_center_of_mass()[i],
+            dry.bodies[dry.crafts[&1].handle].local_center_of_mass()[i],
+            1.0e-12,
+        );
+    }
+    near(w.crafts[&1].radius, dry.crafts[&1].radius, 1.0e-12);
+}
+
+#[test]
+fn changing_the_mass_keeps_the_velocity_of_every_point_of_the_body() {
+    let mut w = World::default();
+    let mut s = state(0., 80., 0.);
+    s[3..7].copy_from_slice(&[0.2, 0.5, -0.3, 0.8]);
+    s[7..10].copy_from_slice(&[4., -1., 2.]);
+    s[10..13].copy_from_slice(&[0.3, 0.2, -0.4]);
+    two_cubes(&mut w, 1, &s, &DRY);
+    let handle = w.crafts[&1].handle;
+    let probes = [
+        Pos::new(0., 0., 0.),
+        Pos::new(2., 3., -1.),
+        Pos::new(-4., 1., 5.),
+    ];
+    let point_velocity = |w: &World, p: &Pos| {
+        let body = &w.bodies[handle];
+        let arm = body.rotation() * (p.coords - body.local_center_of_mass().coords);
+        body.linvel() + body.angvel().cross(&arm)
+    };
+    let before: Vec<_> = probes.iter().map(|p| point_velocity(&w, p)).collect();
+    let spin = *w.bodies[handle].angvel();
+    let com = *w.bodies[handle].local_center_of_mass();
+    let origin = *w.bodies[handle].translation();
+
+    w.set_extra_mass(1, &EXTRA).unwrap();
+
+    let body = &w.bodies[handle];
+    assert_ne!(*body.local_center_of_mass(), com, "the center of mass moved");
+    assert_eq!(*body.translation(), origin, "the body did not jump");
+    assert_eq!(*body.angvel(), spin, "the spin is untouched");
+    for (p, v) in probes.iter().zip(before) {
+        let now = point_velocity(&w, p);
+        for i in 0..3 {
+            near(now[i], v[i], 1.0e-12);
+        }
+    }
+    // It still flies: one tick later the mass reported is the new one.
+    let out = run(&mut w, 1, 1);
+    near(out[13], 600., 1.0e-10);
+}
+
+#[test]
+fn a_frozen_body_gets_the_same_velocity_correction_when_it_wakes() {
+    let mut w = World::default();
+    let mut s = state(0., 80., 0.);
+    s[7..10].copy_from_slice(&[1., 0., 0.]);
+    s[10..13].copy_from_slice(&[0., 0., 1.]);
+    two_cubes(&mut w, 1, &s, &DRY);
+    w.set_active(1, false).unwrap();
+    w.set_extra_mass(1, &EXTRA).unwrap();
+    let frozen = w.crafts[&1].frozen.unwrap();
+    // The center moved from (0.5, 0, 0) to (1/3, 2/3, 1/3); the point that was the center keeps spin x arm on top of its 1 m/s.
+    near(frozen.linvel.x, 1. - 2. / 3., 1.0e-12);
+    near(frozen.linvel.y, -1. / 6., 1.0e-12);
+    near(frozen.linvel.z, 0., 1.0e-12);
+    w.set_active(1, true).unwrap();
+    assert_eq!(*w.bodies[w.crafts[&1].handle].linvel(), frozen.linvel);
+}
+
+#[test]
+fn a_bad_mass_leaves_the_body_alone() {
+    let mut w = World::default();
+    let s = state(0., 10., 0.);
+    two_cubes(&mut w, 1, &s, &DRY);
+    w.set_extra_mass(1, &EXTRA).unwrap();
+    let handle = w.crafts[&1].handle;
+    let (mass, com) = {
+        let b = &w.bodies[handle];
+        (b.mass(), *b.local_center_of_mass())
+    };
+    let nan = [f64::NAN, 0., 0., 0.5, 0.5, 0.5, 10.];
+    let zero = [0., 0., 0., 0.5, 0.5, 0.5, 0.];
+    let huge = [0., 0., 0., 0.5, 0.5, 0.5, 1.0e9];
+    for bad in [
+        [EXTRA.as_slice(), nan.as_slice()].concat(),
+        [EXTRA.as_slice(), zero.as_slice()].concat(),
+        [EXTRA.as_slice(), huge.as_slice()].concat(),
+        EXTRA[..6].to_vec(),
+    ] {
+        assert!(w.set_extra_mass(1, &bad).is_err());
+    }
+    assert!(w.set_extra_mass(99, &EXTRA).is_err());
+    let b = &w.bodies[handle];
+    near(b.mass(), mass, 0.);
+    assert_eq!(*b.local_center_of_mass(), com);
+}
+
+#[test]
+fn an_impulse_after_a_change_of_mass_gives_the_speed_of_the_new_mass() {
+    let mut w = World::default();
+    let s = state(0., 1000., 0.);
+    two_cubes(&mut w, 1, &s, &DRY);
+    w.set_environment(Environment::parse(&[0.; 10]).unwrap());
+    w.set_extra_mass(1, &EXTRA).unwrap();
+    w.impulse(1, Vec3::new(1200., 0., 0.)).unwrap();
+    near(w.bodies[w.crafts[&1].handle].linvel().x, 2., 1.0e-12);
+    let out = run(&mut w, 1, 3);
+    near(out[7], 2., 1.0e-9);
+    near(out[13], 600., 1.0e-10);
+}
+
+#[test]
+fn a_body_built_with_extra_mass_matches_one_that_was_given_it_later() {
+    let mut s = state(0., 50., 0.);
+    s[7..10].copy_from_slice(&[3., 1., -2.]);
+    s[10..13].copy_from_slice(&[0.2, -0.1, 0.4]);
+    let shapes = [
+        [-1., 0., 0., 0.5, 0.5, 0.5, 0.7, 0.],
+        [1., 0., 0., 0.5, 0.5, 0.5, 0.7, 0.],
+    ]
+    .concat();
+    let mut built = World::default();
+    built
+        .add_body_with_cavities(1, &s, &shapes, &[], &DRY, &EXTRA, &[], &[])
+        .unwrap();
+    let mut later = World::default();
+    two_cubes(&mut later, 1, &s, &DRY);
+    later.set_extra_mass(1, &EXTRA).unwrap();
+    let (a, b) = (&built.bodies[built.crafts[&1].handle], &later.bodies[later.crafts[&1].handle]);
+    near(a.mass(), 600., 1.0e-10);
+    near(a.mass(), b.mass(), 1.0e-10);
+    for i in 0..3 {
+        near(a.local_center_of_mass()[i], b.local_center_of_mass()[i], 1.0e-12);
+    }
+    let (ia, ib) = (inertia_of(&built, 1), inertia_of(&later, 1));
+    for i in 0..3 {
+        for j in 0..3 {
+            near(ia[(i, j)], ib[(i, j)], 1.0e-9);
+        }
+    }
+    // The state given is that of the total: nothing is moved or corrected when the body is built.
+    assert_eq!(*a.linvel(), Vec3::new(3., 1., -2.));
+    // And what it was built with can be taken away again, which leaves only the hull's own mass.
+    built.set_extra_mass(1, &[]).unwrap();
+    near(built.bodies[built.crafts[&1].handle].mass(), 400., 1.0e-10);
 }

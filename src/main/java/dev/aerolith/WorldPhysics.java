@@ -287,7 +287,7 @@ public final class WorldPhysics {
             Hull hull = craft.hull();
             Hull.Colliders geometry = hull.colliders(materials);
             body.id = NativePhysics.addBodyWithCavities(world, craft.nativeState(), geometry.boxes(),
-                    geometry.frictionCells(), hull.masses(), hull.surfaces, hull.cavities);
+                    geometry.frictionCells(), hull.masses(), craft.extraParts(), hull.surfaces, hull.cavities);
             bodies.put(body.id, body);
             if (craft.flightSpeedLimit() != DEFAULT_FLIGHT_SPEED) {
                 NativePhysics.setSpeedLimit(world, body.id, craft.flightSpeedLimit());
@@ -374,6 +374,24 @@ public final class WorldPhysics {
             attach(craft, body);
         } catch (RuntimeException | LinkageError failure) {
             fail(failure);
+        }
+    }
+
+    /**
+     * Tells the engine that the mass added to a craft changed (see {@link CraftEntity#extraParts}). The colliders stay as they
+     * are, the body keeps its pose and the velocity of each of its points, and a sleeping body is not woken. False when
+     * the craft has no body yet: it will be built with the new mass.
+     */
+    boolean updateMass(CraftEntity craft) {
+        Body body = crafts.get(craft);
+        if (failed || world == 0 || body == null || body.id == 0) return false;
+        try {
+            collectStep();
+            NativePhysics.setExtraMass(world, body.id, craft.extraParts());
+            return true;
+        } catch (RuntimeException | LinkageError failure) {
+            fail(failure);
+            return false;
         }
     }
 
@@ -554,7 +572,7 @@ public final class WorldPhysics {
         if (velocity.lengthSqr() > 3600) velocity = velocity.normalize().scale(60);
         Vec3 gravity = environment.gravityAt(craft.worldCenterOfMass());
         Vec3 impulse = velocity.subtract(craft.comVelocity()).scale(0.9)
-                .subtract(gravity.scale(STEP_SECONDS)).scale(craft.hull().mass);
+                .subtract(gravity.scale(STEP_SECONDS)).scale(craft.mass());
         Quaternionf rotation = grab.rotation;
         NativePhysics.staffPull(world, body.id, impulse.x, impulse.y, impulse.z, rotation.x, rotation.y, rotation.z, rotation.w);
     }

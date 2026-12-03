@@ -51,7 +51,7 @@ public final class CraftTransfer {
                 || !Float.isFinite(norm) || norm <= 0.0f || !canMoveCraft(craft)) return false;
 
         Quaternionf rotation = new Quaternionf(orientation).normalize();
-        Vec3 origin = centerOfMass.subtract(Hull.rotate(rotation, craft.hull().localCom));
+        Vec3 origin = centerOfMass.subtract(Hull.rotate(rotation, craft.localCom()));
         if (!validPosition(destination, origin)) return false;
         Vec3 priorOrigin = craft.position();
         Quaternionf priorRotation = craft.orientation(1f);

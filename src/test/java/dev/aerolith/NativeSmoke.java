@@ -64,11 +64,39 @@ final class NativeSmoke {
                 throw new AssertionError("The native aerodynamic load did not reach the telemetry");
             }
             NativePhysics.removeBody(world, panel);
+            checkExtraMass(world);
             checkGas();
             checkCapacity(world);
         } finally {
             NativePhysics.destroyWorld(world);
         }
+    }
+
+    private static void checkExtraMass(long world) {
+        NativePhysics.setEnvironment(world, new double[10]);
+        double[] pose = {0, 800, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0};
+        long body = NativePhysics.addBody(world, pose, new double[] {0, 0, 0, .5, .5, .5, .65, 0}, new double[0],
+                new double[] {0, 0, 0, .5, .5, .5, 100}, new double[0]);
+        NativePhysics.setExtraMass(world, body, new double[] {0, 2, 0, .5, .5, .5, 300});
+        NativePhysics.impulse(world, body, 800, 0, 0);
+        double[] heavy = NativePhysics.step(world, 0, 0, 0);
+        if (heavy.length != NativePhysics.RECORD || Math.abs(heavy[8] - 2) > 1e-9) {
+            throw new AssertionError("The added mass did not reach the engine: vx=" + (heavy.length > 8 ? heavy[8] : Double.NaN));
+        }
+        NativePhysics.setExtraMass(world, body, new double[0]);
+        NativePhysics.impulse(world, body, 100, 0, 0);
+        double[] light = NativePhysics.step(world, 0, 0, 0);
+        if (light.length != NativePhysics.RECORD || Math.abs(light[8] - 3) > 1e-9) {
+            throw new AssertionError("Taking the added mass away did not reach the engine: vx=" + (light.length > 8 ? light[8] : Double.NaN));
+        }
+        try {
+            NativePhysics.setExtraMass(world, body, new double[] {0, 0, 0, .5, .5, .5, 0});
+            throw new AssertionError("A massless part was accepted");
+        } catch (IllegalArgumentException expected) {
+            // The body keeps what it had.
+        }
+        NativePhysics.removeBody(world, body);
+        NativePhysics.setEnvironment(world, new double[] {0, 0, -9.81, 0, 0, 0, 1.225, 0, 0, 1_000});
     }
 
     private static void checkGas() {

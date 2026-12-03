@@ -104,6 +104,8 @@ overrides = ["minecraft:packed_ice=0.015", "minecraft:oak_planks=0.82"]
 
 `dev.aerolith.api` exposes craft assembly, queries, editing, impulses and flight controls via `AerolithApi` and `CraftHandle`. Use them on the thread that owns the level. Use `AerolithMaterials` during common setup to define density, friction, sealing or aerodynamic behavior. Thrusters and flight surfaces are available to add-ons; they do not add vanilla items or controls. Post-step listeners run on the server thread after a completed step is applied, not on every server tick when physics is late.
 
+**Mass that comes and goes.** `CraftHandle.setAdditionalMass(localOffset, kilograms)` (or `setAdditionalMasses(map)` for many blocks at once) puts extra mass into a solid block of a flying craft, spread over its cell: fuel, cargo or ballast. The mass, center of mass and inertia follow at once without rebuilding the hull; the craft does not jump, and every point of it keeps its velocity (the spin is kept as it was, not the angular momentum). `mass()` is then the blocks' mass plus the added mass, `blockMass()` the blocks' alone. A block takes what it holds with it when it is removed, a piece that breaks off keeps what its own blocks hold, and the added mass is saved with the craft. At most 100,000 kg per block; a block that is not a solid block of the craft, or a bad amount, is refused and nothing changes. One call takes tens of microseconds (22 us on a 216-block craft, 37 us on a 13,824-block one), so change it a few times a second, not per block per tick. The client does not know the added mass: the center-of-mass marker of F3+B shows the blocks' own.
+
 ```java
 craft.setLoadsChunks(false); // Default: fly and run the plot without requesting world chunks.
 craft.setLinearVelocity(new Vec3(24_000, 0, 0)); // World-space m/s; raises the craft's speed limit if needed.
@@ -243,7 +245,7 @@ relocation, editing the masks, hashing the results and Minecraft's world access 
 same JDK and worker count for both JARs:
 
 ```sh
-jar=build/libs/aerolith-0.4.24.jar
+jar=build/libs/aerolith-0.4.25.jar
 javac -proc:none -cp "$jar" -d build/gas-bench tools/GasStepBench.java
 AEROLITH_THREADS=1 java --enable-native-access=ALL-UNNAMED -cp "build/gas-bench:$jar" GasStepBench
 ```

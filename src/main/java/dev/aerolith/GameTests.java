@@ -117,6 +117,13 @@ final class GameTests {
         add("exhaustpushesplayersbutnotthroughwalls", "aerolith_exhaust", 60, false, ExhaustGameTests::exhaustPushesExposedPlayers);
         add("exhaustaffectsplayersbetweenflowaxes", "aerolith_exhaust_volume", 60, false, ExhaustGameTests::exhaustActsBetweenLines);
         add("exhaustrespondstoatmospheredensity", "aerolith_exhaust_density", 60, false, ExhaustGameTests::exhaustRespondsToAtmosphere);
+        add("addedmassmovesthecenterofmasswithoutrebuildingthehull", "aerolith_mass_1", 100, false, MassGameTests::addedMassMovesTheCenterOfMassWithoutRebuildingTheHull);
+        add("theengineweighswhattheapisays", "aerolith_mass_2", 100, false, MassGameTests::theEngineWeighsWhatTheApiSays);
+        add("everypointofamovingcraftkeepsitsvelocitywhenthemasschanges", "aerolith_mass_3", 100, false, MassGameTests::everyPointOfAMovingCraftKeepsItsVelocityWhenTheMassChanges);
+        add("replacingalltheaddedmassisallornothing", "aerolith_mass_4", 100, false, MassGameTests::replacingAllTheAddedMassIsAllOrNothing);
+        add("addedmassgoeswithitsblockwhenapiecebreaksoff", "aerolith_mass_5", 100, false, MassGameTests::addedMassGoesWithItsBlockWhenAPieceBreaksOff);
+        add("addedmassissavedwiththecraft", "aerolith_mass_6", 100, false, MassGameTests::addedMassIsSavedWithTheCraft);
+        add("changingthemasscostsmicroseconds", "aerolith_mass_7", 100, false, MassGameTests::changingTheMassCostsMicroseconds);
         FUNCTIONS.register(bus);
         bus.addListener(GameTests::registerInstances);
     }

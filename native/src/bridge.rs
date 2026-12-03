@@ -178,6 +178,7 @@ pub extern "system" fn Java_dev_aerolith_NativePhysics_addBodyWithCavities<'a>(
     boxes: JDoubleArray<'a>,
     friction_cells: JDoubleArray<'a>,
     masses: JDoubleArray<'a>,
+    extra: JDoubleArray<'a>,
     surfaces: JDoubleArray<'a>,
     cavities: JDoubleArray<'a>,
 ) -> jlong {
@@ -186,11 +187,12 @@ pub extern "system" fn Java_dev_aerolith_NativePhysics_addBodyWithCavities<'a>(
         let boxes = read_array(env, &boxes, 8 * MAX_BOXES)?;
         let cells = read_array(env, &friction_cells, MAX_BOXES)?;
         let masses = read_array(env, &masses, 7 * MAX_PARTS)?;
+        let extra = read_array(env, &extra, 7 * MAX_PARTS)?;
         let surfaces = read_array(env, &surfaces, 8 * MAX_SURFACES)?;
         let cavities = read_array(env, &cavities, 6 * MAX_BOXES)?;
         let id = registry()?.allocate()?;
         in_world(world, |w| {
-            w.add_body_with_cavities(id, &state, &boxes, &cells, &masses, &surfaces, &cavities)
+            w.add_body_with_cavities(id, &state, &boxes, &cells, &masses, &extra, &surfaces, &cavities)
         })?;
         Ok(id)
     })
@@ -306,6 +308,21 @@ pub extern "system" fn Java_dev_aerolith_NativePhysics_setFlightBounds<'a>(
         in_world(world, |w| {
             w.set_flight_bounds(Vec3::new(min_x, min_y, min_z), Vec3::new(max_x, max_y, max_z))
         })
+    })
+    .resolve::<JavaException>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_aerolith_NativePhysics_setExtraMass<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    world: jlong,
+    body: jlong,
+    masses: JDoubleArray<'a>,
+) {
+    env.with_env(|env| {
+        let masses = read_array(env, &masses, 7 * MAX_PARTS)?;
+        in_world(world, |w| w.set_extra_mass(body, &masses))
     })
     .resolve::<JavaException>();
 }

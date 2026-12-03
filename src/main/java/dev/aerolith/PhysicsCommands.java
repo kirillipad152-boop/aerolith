@@ -27,7 +27,7 @@ final class PhysicsCommands {
                 .then(Commands.literal("inspect").then(Commands.argument("craft", EntityArgument.entity()).executes(context -> {
                     if (!(EntityArgument.getEntity(context, "craft") instanceof CraftEntity craft) || craft.hull() == null) return unsuitable(context);
                     context.getSource().sendSuccess(() -> Component.translatable("message.aerolith.inspect",
-                            craft.blocks().size(), format(craft.hull().mass), format(craft.speed()), format(craft.spin())), false);
+                            craft.blocks().size(), format(craft.mass()), format(craft.speed()), format(craft.spin())), false);
                     return 1;
                 })))
                 .then(Commands.literal("assemble").requires(s -> net.minecraft.commands.Commands.LEVEL_GAMEMASTERS.check(s.permissions()))
