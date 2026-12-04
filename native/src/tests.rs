@@ -207,13 +207,29 @@ fn staff_turns_a_body_with_torque_and_leaves_its_pose_to_the_solver() {
 }
 
 #[test]
+fn center_load_cancels_gravity_during_translation_without_twisting_the_body() {
+    let mut w = World::default();
+    w.set_environment(Environment::parse(&[0., 0., -GRAVITY, 0., 0., 0., 0., 0., 0., 0.]).unwrap());
+    let mut initial = state(0., 40., 0.);
+    initial[7] = 50.;
+    w.add_uniform(1, &initial, &CUBE, &[]).unwrap();
+    w.load_at(1, Vec3::y() * (CUBE[6] * GRAVITY * TICK), None, false).unwrap();
+    let coasting = run(&mut w, 1, 1);
+    near(coasting[0], 50. * TICK, 1e-10);
+    near(coasting[1], 40., 1e-10);
+    near(coasting[8], 0., 1e-10);
+    near(coasting[12], 0., 1e-10);
+    near(run(&mut w, 1, 1)[8], -GRAVITY * TICK, 1e-10);
+}
+
+#[test]
 fn a_wall_is_not_ground_and_a_new_load_or_missing_floor_requires_fine_steps() {
     let (mut w, _) = resting_world(&[]);
     for _ in 0..8 {
         w.advance(ZERO).unwrap();
     }
     assert!(w.calm(ZERO), "ground supporting the cube should qualify");
-    w.load_at(1, Vec3::x() * 25., Pos::new(0., 1., 0.), false)
+    w.load_at(1, Vec3::x() * 25., Some(Pos::new(0., 1., 0.)), false)
         .unwrap();
     assert!(!w.calm(ZERO), "a new off-center load needs the fine solver");
     w.advance(ZERO).unwrap();
@@ -1416,7 +1432,7 @@ fn a_load_that_stands_still_neither_wakes_nor_speeds_up_a_sleeping_hull() {
     }
     let handle = w.crafts[&1].handle;
     for _ in 0..50 {
-        w.load_at(1, Vec3::new(0., -34., 0.), Pos::new(0.2, 1., 0.), true)
+        w.load_at(1, Vec3::new(0., -34., 0.), Some(Pos::new(0.2, 1., 0.)), true)
             .unwrap();
         assert!(w.step(ZERO).unwrap().is_empty());
     }
@@ -1428,7 +1444,7 @@ fn a_load_that_stands_still_neither_wakes_nor_speeds_up_a_sleeping_hull() {
 fn a_hull_under_a_still_load_can_fall_asleep() {
     let (mut w, _) = resting_world(&[]);
     for _ in 0..400 {
-        w.load_at(1, Vec3::new(0., -34., 0.), Pos::new(0.2, 1., 0.), true)
+        w.load_at(1, Vec3::new(0., -34., 0.), Some(Pos::new(0.2, 1., 0.)), true)
             .unwrap();
         w.step(ZERO).unwrap();
     }

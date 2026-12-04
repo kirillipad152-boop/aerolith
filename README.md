@@ -127,6 +127,9 @@ AerolithApi.setFlightEnvironment(level, new FlightEnvironment(
 
 Planet gravity points toward the centre and falls off with distance squared above the surface. Air density falls exponentially above the reference altitude; above a planet, altitude means distance from its surface. `UniformGravity` sets any constant acceleration vector and `Atmosphere.uniform(...)` sets constant air density. `setWind(...)` controls ambient wind independently. In orbit use a higher craft speed limit as needed (circular speed is `sqrt(local gravity × distance from centre)`). Set the environment again when the level loads. These settings affect Aerolith crafts; vanilla players and mobs keep their own gravity.
 
+An optional fourth `Atmosphere` argument sets the altitude where density reaches zero. The exponential tapers smoothly over the last scale height. Without that argument the exponential never cuts off.
+For a force on the craft's centre of mass that should act throughout the next physics step, use `CraftHandle.applyCenterLoad` with force multiplied by the step duration (N·s). Unlike `applyImpulse`, it spreads the momentum change across the native substeps without generating torque.
+
 To change the air without touching gravity, water or wind, use `AerolithApi.setAtmosphere(level, profile)` for a
 new profile, or `AerolithApi.setAirDensity(level, kgPerCubicMeter)` to change only its reference density. For example,
 `setAirDensity(level, 0)` removes ambient air but does not turn off gravity. Read local density using
@@ -245,7 +248,7 @@ relocation, editing the masks, hashing the results and Minecraft's world access 
 same JDK and worker count for both JARs:
 
 ```sh
-jar=build/libs/aerolith-0.4.25.jar
+jar=build/libs/aerolith-0.4.26.jar
 javac -proc:none -cp "$jar" -d build/gas-bench tools/GasStepBench.java
 AEROLITH_THREADS=1 java --enable-native-access=ALL-UNNAMED -cp "build/gas-bench:$jar" GasStepBench
 ```

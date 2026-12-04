@@ -128,6 +128,9 @@ public interface CraftHandle {
     /** Applies a world-space linear impulse (N·s) at the center of mass (server-only). */
     boolean applyImpulse(Vec3 impulse);
 
+    /** Spreads a world-space impulse (N·s) across the next physics step at the moving center of mass (server-only). */
+    boolean applyCenterLoad(Vec3 impulse);
+
     /** Applies a world-space impulse (N·s) at a world-space point (server-only). */
     boolean applyImpulseAt(Vec3 impulse, Vec3 worldPoint);
 

@@ -494,7 +494,9 @@ pub(super) fn apply_forces(
     }
     for &(load, point) in &craft.loads {
         force += load;
-        torque += (point - com).cross(&load);
+        if let Some(point) = point {
+            torque += (point - com).cross(&load);
+        }
     }
     body.reset_forces(false);
     body.reset_torques(false);

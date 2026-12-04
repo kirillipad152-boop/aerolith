@@ -300,6 +300,10 @@ public final class InternalApi {
             return entity.level() instanceof ServerLevel server && WorldPhysics.of(server).impulse(entity, impulse);
         }
 
+        @Override public boolean applyCenterLoad(Vec3 impulse) {
+            return entity.level() instanceof ServerLevel server && WorldPhysics.of(server).centerLoad(entity, impulse);
+        }
+
         @Override public boolean applyImpulseAt(Vec3 impulse, Vec3 worldPoint) {
             return entity.level() instanceof ServerLevel server && WorldPhysics.of(server).impulseAt(entity, impulse, worldPoint);
         }

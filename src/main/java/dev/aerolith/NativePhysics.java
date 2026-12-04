@@ -29,7 +29,7 @@ final class NativePhysics {
     static native void setExtraMass(long world, long body, double[] masses);
     static native void removeBody(long world, long body);
     static native void setActive(long world, long body, boolean active);
-    // Gravity model tag, vector (acceleration or planet centre), radius, surface gravity, density, altitude, scale, water density.
+    // Gravity tag and vector, planet radius and gravity, air density/reference altitude/scale, water density, optional vacuum altitude.
     static native void setEnvironment(long world, double[] configuration);
     static native void setFlightBounds(long world, double minX, double minY, double minZ, double maxX, double maxY, double maxZ);
     static native void setSpeedLimit(long world, long body, double metersPerSecond);
@@ -44,6 +44,7 @@ final class NativePhysics {
     static native void impulseAt(long world, long body, double ix, double iy, double iz, double px, double py, double pz);
     // The same spread over the coming tick, for what stands on the body; a still load leaves a body at rest alone.
     static native void loadAt(long world, long body, double ix, double iy, double iz, double px, double py, double pz, boolean still);
+    static native void loadAtCenter(long world, long body, double ix, double iy, double iz);
     static native void wake(long world, long body);
     static native void setTerrain(long world, long key, double[] boxes);
     static native void setWater(long world, long key, double[] cells);

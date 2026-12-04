@@ -267,7 +267,7 @@ struct Craft {
     /// The mass of the hull's own parts, as it was built; mass added later is combined with it.
     dry_mass: MassProperties,
     /// Forces during the coming tick and where they act: what stands on the craft.
-    loads: Vec<(Vec3, Pos)>,
+    loads: Vec<(Vec3, Option<Pos>)>,
     /// Whether it was awake at any point of the tick being simulated.
     moved: bool,
 }
@@ -747,8 +747,8 @@ impl World {
 
     /// Something stands on the craft during the next tick, and passes this impulse on over the whole of it. A still load
     /// does not disturb a body at rest, which settled under its weight already.
-    fn load_at(&mut self, id: i64, impulse: Vec3, point: Pos, still: bool) -> Result<()> {
-        bound_impulse(impulse, point)?;
+    fn load_at(&mut self, id: i64, impulse: Vec3, point: Option<Pos>, still: bool) -> Result<()> {
+        bound_impulse(impulse, point.unwrap_or_else(Pos::origin))?;
         let craft = self
             .crafts
             .get_mut(&id)

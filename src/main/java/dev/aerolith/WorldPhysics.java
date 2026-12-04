@@ -412,6 +412,15 @@ public final class WorldPhysics {
         return true;
     }
 
+    boolean centerLoad(CraftEntity craft, Vec3 impulse) {
+        Body body = crafts.get(craft);
+        if (failed || world == 0 || body == null || body.id == 0 || !body.active) return false;
+        collectStep();
+        NativePhysics.loadAtCenter(world, body.id, impulse.x, impulse.y, impulse.z);
+        body.asleep = false;
+        return true;
+    }
+
     boolean wake(CraftEntity craft) {
         Body body = crafts.get(craft);
         if (failed || world == 0 || body == null || body.id == 0 || !body.active) return false;
@@ -876,7 +885,8 @@ public final class WorldPhysics {
         if (environment.equals(appliedEnvironment)) return;
         var atmosphere = environment.atmosphere();
         double[] config = {0, 0, 0, 0, 0, 0,
-                atmosphere.density(), atmosphere.referenceAltitude(), atmosphere.scaleHeight(), environment.waterDensity()};
+                atmosphere.density(), atmosphere.referenceAltitude(), atmosphere.scaleHeight(), environment.waterDensity(),
+                atmosphere.vacuumAltitude()};
         switch (environment.gravity()) {
             case FlightEnvironment.UniformGravity uniform -> {
                 config[1] = uniform.acceleration().x;

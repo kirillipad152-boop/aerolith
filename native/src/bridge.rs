@@ -282,7 +282,7 @@ pub extern "system" fn Java_dev_aerolith_NativePhysics_setEnvironment<'a>(
     configuration: JDoubleArray<'a>,
 ) {
     env.with_env(|env| {
-        let values = read_array(env, &configuration, 10)?;
+        let values = read_array(env, &configuration, 11)?;
         let environment = Environment::parse(&values)?;
         in_world(world, |w| {
             w.set_environment(environment);
@@ -412,10 +412,24 @@ pub extern "system" fn Java_dev_aerolith_NativePhysics_loadAt<'a>(
 ) {
     env.with_env(|_| {
         in_world(world, |w| {
-            w.load_at(body, Vec3::new(ix, iy, iz), Pos::new(px, py, pz), still)
+            w.load_at(body, Vec3::new(ix, iy, iz), Some(Pos::new(px, py, pz)), still)
         })
     })
     .resolve::<JavaException>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_aerolith_NativePhysics_loadAtCenter<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    world: jlong,
+    body: jlong,
+    ix: jdouble,
+    iy: jdouble,
+    iz: jdouble,
+) {
+    env.with_env(|_| in_world(world, |w| w.load_at(body, Vec3::new(ix, iy, iz), None, false)))
+        .resolve::<JavaException>();
 }
 
 #[unsafe(no_mangle)]
