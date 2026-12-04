@@ -72,12 +72,21 @@ public record FlightEnvironment(Gravity gravity, Atmosphere atmosphere, double w
      * Density (kg/m³) at and below the reference altitude. Above it, density falls exponentially
      * with altitude divided by the scale height. Zero scale height means uniform density.
      * Altitudes are world Y for uniform gravity and height above the surface for planet gravity.
+     * A finite vacuum altitude tapers density to zero over the last scale height above the reference altitude.
+     * With a zero scale height the transition is abrupt. The three-argument profile has no vacuum cutoff.
      */
-    public record Atmosphere(double density, double referenceAltitude, double scaleHeight) {
+    public record Atmosphere(double density, double referenceAltitude, double scaleHeight, double vacuumAltitude) {
         public Atmosphere {
             checkRange(density, 0, 100_000, "air density (kg/m³)");
             checkRange(referenceAltitude, -Double.MAX_VALUE, Double.MAX_VALUE, "reference altitude (m)");
             checkRange(scaleHeight, 0, Double.MAX_VALUE, "scale height (m)");
+            if (!(vacuumAltitude > referenceAltitude)) {
+                throw new IllegalArgumentException("Vacuum altitude must exceed reference altitude");
+            }
+        }
+
+        public Atmosphere(double density, double referenceAltitude, double scaleHeight) {
+            this(density, referenceAltitude, scaleHeight, Double.POSITIVE_INFINITY);
         }
 
         public static Atmosphere uniform(double density) {
@@ -85,7 +94,12 @@ public record FlightEnvironment(Gravity gravity, Atmosphere atmosphere, double w
         }
 
         public double densityAt(double altitude) {
-            return scaleHeight == 0 ? density : density * Math.exp(-Math.max(0, altitude - referenceAltitude) / scaleHeight);
+            if (altitude >= vacuumAltitude) return 0;
+            if (scaleHeight == 0) return density;
+            double exponential = density * Math.exp(-Math.max(0, altitude - referenceAltitude) / scaleHeight);
+            if (vacuumAltitude == Double.POSITIVE_INFINITY) return exponential;
+            double t = Math.min(1, (vacuumAltitude - altitude) / Math.min(scaleHeight, vacuumAltitude - referenceAltitude));
+            return exponential * t * t * (3 - 2 * t);
         }
     }
 

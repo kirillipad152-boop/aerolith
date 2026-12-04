@@ -63,6 +63,14 @@ final class NativeSmoke {
                     || samples[first + 2] != 0.5 || !(samples[first + 5] < -100)) {
                 throw new AssertionError("The native aerodynamic load did not reach the telemetry");
             }
+            NativePhysics.setEnvironment(world, new double[] {0, 0, -9.81, 0, 0, 0, 1.225, 0, 5, 1_000, 30});
+            NativePhysics.setLinearVelocity(world, panel, 0, 0, 0);
+            NativePhysics.loadAtCenter(world, panel, 0, 480 * 9.81 * 0.05, 0);
+            double[] hovering = NativePhysics.step(world, -20, 0, 0);
+            if (Math.abs(hovering[8]) > 1e-8 || Math.abs(hovering[9]) > 1e-8
+                    || Math.abs(hovering[2] - samples[3]) > 1e-8) {
+                throw new AssertionError("The native center load did not cancel gravity in vacuum");
+            }
             NativePhysics.removeBody(world, panel);
             checkExtraMass(world);
             checkGas();

@@ -221,11 +221,13 @@ final class ExhaustGameTests {
         try {
             AerolithApi.setFlightEnvironment(level, new FlightEnvironment(gravity, FlightEnvironment.Atmosphere.uniform(2), 850));
             AerolithApi.setWind(level, wind);
-            var profile = new FlightEnvironment.Atmosphere(1.225, outlet.y, 20);
+            var profile = new FlightEnvironment.Atmosphere(1.225, outlet.y, 20, outlet.y + 120);
             AerolithApi.setAtmosphere(level, profile);
             var env = AerolithApi.getFlightEnvironment(level);
             test.assertTrue(env.atmosphere().equals(profile)
-                    && Math.abs(env.airDensityAt(outlet.add(0, 20, 0)) - 1.225 / Math.E) < 1e-12,
+                    && Math.abs(env.airDensityAt(outlet.add(0, 20, 0)) - 1.225 / Math.E) < 1e-12
+                    && Math.abs(env.airDensityAt(outlet.add(0, 110, 0)) - 0.5 * 1.225 * Math.exp(-5.5)) < 1e-12
+                    && env.airDensityAt(outlet.add(0, 120, 0)) == 0,
                     "The supplied density profile was not used");
 
             var jet = new ExhaustJet(outlet, EAST, .6, .35, 12, 50, 100, 1_800, 1_000);
@@ -234,6 +236,7 @@ final class ExhaustGameTests {
             var vacuumEnv = AerolithApi.getFlightEnvironment(level);
             test.assertTrue(vacuumEnv.airDensityAt(outlet) == 0 && vacuumEnv.atmosphere().referenceAltitude() == outlet.y
                     && vacuumEnv.atmosphere().scaleHeight() == 20 && vacuumEnv.gravity().equals(gravity)
+                    && vacuumEnv.atmosphere().vacuumAltitude() == profile.vacuumAltitude()
                     && vacuumEnv.waterDensity() == 850 && AerolithApi.getWind(level).equals(wind),
                     "Changing density changed another part of the flight environment");
             var vacuum = AerolithApi.sampleWorldExhaust(level, jet);

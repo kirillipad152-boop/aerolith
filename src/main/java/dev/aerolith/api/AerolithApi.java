@@ -157,7 +157,8 @@ public final class AerolithApi {
         var current = getFlightEnvironment(level);
         var profile = current.atmosphere();
         setFlightEnvironment(level, new FlightEnvironment(current.gravity(),
-                new FlightEnvironment.Atmosphere(kilogramsPerCubicMeter, profile.referenceAltitude(), profile.scaleHeight()),
+                new FlightEnvironment.Atmosphere(kilogramsPerCubicMeter, profile.referenceAltitude(),
+                        profile.scaleHeight(), profile.vacuumAltitude()),
                 current.waterDensity()));
     }
 
