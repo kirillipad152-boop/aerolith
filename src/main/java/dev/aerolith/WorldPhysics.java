@@ -23,6 +23,7 @@ import java.util.concurrent.TimeoutException;
 import com.google.common.util.concurrent.Uninterruptibles;
 import dev.aerolith.api.AerolithEvents;
 import dev.aerolith.api.FlightEnvironment;
+import dev.aerolith.api.WindSample;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
@@ -73,7 +74,10 @@ public final class WorldPhysics {
     long testStepDelayMs;
     private int awake;
     private boolean failed;
-    private Vec3 wind = Vec3.ZERO;
+    private Vec3 fixedWind = Vec3.ZERO;
+    private boolean weatherWindEnabled;
+    private Vec3 cachedWeatherWind;
+    private long cachedWeatherWindTick;
     private FlightEnvironment environment = FlightEnvironment.NORMAL;
     private FlightEnvironment appliedEnvironment = FlightEnvironment.NORMAL;
     private long exhaustTick = Long.MIN_VALUE;
@@ -750,7 +754,7 @@ public final class WorldPhysics {
         NativePhysics.setFlightBounds(world, border.getMinX(), -20_000_000, border.getMinZ(),
                 border.getMaxX(), 20_000_000, border.getMaxZ());
         long steppingWorld = world, delay = testStepDelayMs;
-        Vec3 steppingWind = wind;
+        Vec3 steppingWind = wind();
         long[] watches = airWatches.isEmpty() ? NativePhysics.NO_WATCHES : airWatches.stream().mapToLong(body -> body.id).toArray();
         airWatches.clear();
         // Juno 0.1.0 hooks this exact submit(Callable) in tick() to apply pulls before the worker starts.
@@ -866,11 +870,33 @@ public final class WorldPhysics {
         if (!(Math.abs(value.x) <= 1_000 && Math.abs(value.y) <= 1_000 && Math.abs(value.z) <= 1_000)) {
             throw new IllegalArgumentException("wind components must be in [-1000, 1000] m/s");
         }
-        wind = value;
+        fixedWind = value;
+        weatherWindEnabled(false);
+    }
+
+    void weatherWindEnabled(boolean enabled) {
+        weatherWindEnabled = enabled;
+        cachedWeatherWind = null;
+    }
+
+    boolean weatherWindEnabled() {
+        return weatherWindEnabled;
     }
 
     Vec3 wind() {
-        return wind;
+        if (!weatherWindEnabled) return fixedWind;
+        long tick = level.getGameTime();
+        if (cachedWeatherWind == null || cachedWeatherWindTick != tick) {
+            cachedWeatherWind = WeatherWind.velocity(level.getSeed(), level.dimension().identifier().hashCode(),
+                    tick, level.getRainLevel(1.0F), level.getThunderLevel(1.0F));
+            cachedWeatherWindTick = tick;
+        }
+        return cachedWeatherWind;
+    }
+
+    WindSample sampleWind(Vec3 position) {
+        double density = environment.airDensityAt(position);
+        return density == 0 ? WindSample.VACUUM : new WindSample(wind(), density);
     }
 
     void environment(FlightEnvironment value) {

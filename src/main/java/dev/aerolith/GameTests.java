@@ -117,6 +117,7 @@ final class GameTests {
         add("exhaustpushesplayersbutnotthroughwalls", "aerolith_exhaust", 60, false, ExhaustGameTests::exhaustPushesExposedPlayers);
         add("exhaustaffectsplayersbetweenflowaxes", "aerolith_exhaust_volume", 60, false, ExhaustGameTests::exhaustActsBetweenLines);
         add("exhaustrespondstoatmospheredensity", "aerolith_exhaust_density", 60, false, ExhaustGameTests::exhaustRespondsToAtmosphere);
+        add("windsampling", "aerolith_exhaust_density", 60, false, WindGameTests::windSampling);
         add("addedmassmovesthecenterofmasswithoutrebuildingthehull", "aerolith_mass_1", 100, false, MassGameTests::addedMassMovesTheCenterOfMassWithoutRebuildingTheHull);
         add("theengineweighswhattheapisays", "aerolith_mass_2", 100, false, MassGameTests::theEngineWeighsWhatTheApiSays);
         add("everypointofamovingcraftkeepsitsvelocitywhenthemasschanges", "aerolith_mass_3", 100, false, MassGameTests::everyPointOfAMovingCraftKeepsItsVelocityWhenTheMassChanges);

@@ -136,6 +136,32 @@ new profile, or `AerolithApi.setAirDensity(level, kgPerCubicMeter)` to change on
 `AerolithApi.getFlightEnvironment(level).airDensityAt(worldPosition)`. The new value is visible to exhaust samples
 immediately and is used for craft aerodynamics on the next physics step.
 
+### Wind and in-game launch checks
+
+The default remains still air. Operators can use `/aerolith wind weather on` to enable weather wind in their
+dimension, `/aerolith wind` to see the current dimension-wide vector, and `/aerolith wind weather off` to
+restore the last fixed wind. `/aerolith wind <x> <y> <z>` sets a fixed vector and exits weather mode.
+Settings are in memory; add-ons can reapply them after a level loads with `AerolithApi.setWeatherWindEnabled(level, true)`.
+Wind has smooth gusts and direction changes and gets stronger with rain and thunder. It is shared by all
+crafts in the dimension, not a local airflow or terrain shelter simulation. The same vector feeds craft
+aerodynamics; local air density still follows the atmosphere profile and wind is zero when sampled in vacuum.
+Changing wind can keep parked, unanchored craft awake in the existing physics engine. On busy servers,
+anchor parked craft and check server tick times before enabling weather wind permanently.
+
+On the server thread, sample at the pad immediately before the in-game ignition request commits:
+
+```java
+WindSample wind = AerolithApi.sampleWind(level, padWorldPosition);
+double crosswind = wind.crosswindMetersPerSecond(new Vec3(0, 1, 0));
+boolean hold = crosswind > configuredCrosswindLimit;
+// If hold is true, reject the request before igniting or consuming resources.
+```
+
+The example uses a vertical world-space axis. An add-on can pass its craft's actual world-space launch axis
+and use `speedMetersPerSecond()` or `airDensityKgPerCubicMeter()` for additional game rules.
+The add-on owns the limit, the player-facing status and the ignition decision; Aerolith does not cancel
+launches by itself or change other mods without integration. Sampling never loads chunks.
+
 ### Experimental exhaust API
 
 On the server thread, describe a nozzle and sample it once per tick while it fires. A craft-mounted nozzle uses the

@@ -14,6 +14,7 @@ import dev.aerolith.api.ExhaustSample;
 import dev.aerolith.api.GasSample;
 import dev.aerolith.api.GasStats;
 import dev.aerolith.api.FlightEnvironment;
+import dev.aerolith.api.WindSample;
 import dev.aerolith.api.SurfacePreset;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
@@ -114,6 +115,18 @@ public final class InternalApi {
 
     public static Vec3 getWind(ServerLevel level) {
         return WorldPhysics.of(level).wind();
+    }
+
+    public static void setWeatherWindEnabled(ServerLevel level, boolean enabled) {
+        WorldPhysics.of(level).weatherWindEnabled(enabled);
+    }
+
+    public static boolean isWeatherWindEnabled(ServerLevel level) {
+        return WorldPhysics.of(level).weatherWindEnabled();
+    }
+
+    public static WindSample sampleWind(ServerLevel level, Vec3 worldPosition) {
+        return WorldPhysics.of(level).sampleWind(worldPosition);
     }
 
     public static void setFlightEnvironment(ServerLevel level, FlightEnvironment environment) {

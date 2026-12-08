@@ -46,6 +46,8 @@
   "message.aerolith.stationary": "Stop the craft before recovering it.",
   "message.aerolith.inspect": "Blocks: %1$s · Mass: %2$s kg · Speed: %3$s m/s · Spin: %4$s rad/s",
   "message.aerolith.wind": "Wind (X, Y, Z): %1$s, %2$s, %3$s m/s.",
+  "message.aerolith.wind.weather_on": "Weather wind enabled in this dimension.",
+  "message.aerolith.wind.weather_off": "Weather wind disabled; restored fixed wind.",
   "message.aerolith.airflow_on": "Airflow overlay enabled.",
   "message.aerolith.airflow_off": "Airflow overlay disabled.",
   "message.aerolith.airflow_loads": "Aerodynamic load overlay enabled.",

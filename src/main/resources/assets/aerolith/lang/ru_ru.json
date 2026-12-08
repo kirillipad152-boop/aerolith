@@ -55,6 +55,8 @@
   "message.aerolith.stationary": "Остановите аппарат, прежде чем вернуть его в блоки.",
   "message.aerolith.inspect": "Блоков: %1$s · Масса: %2$s кг · Скорость: %3$s м/с · Вращение: %4$s рад/с",
   "message.aerolith.wind": "Ветер (X, Y, Z): %1$s, %2$s, %3$s м/с.",
+  "message.aerolith.wind.weather_on": "Ветер по погоде включён в этом измерении.",
+  "message.aerolith.wind.weather_off": "Ветер по погоде выключен; восстановлен постоянный ветер.",
   "message.aerolith.not_craft": "Цель не является собранным аппаратом Aerolith.",
   "message.aerolith.physics_failed": "Физика Aerolith остановлена из-за ошибки (см. лог сервера), через несколько секунд она перезапустится.",
   "message.aerolith.mining": "Ломание: %s%%",

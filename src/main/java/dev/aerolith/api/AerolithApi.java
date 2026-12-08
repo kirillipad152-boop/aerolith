@@ -120,17 +120,44 @@ public final class AerolithApi {
                 Objects.requireNonNull(orientation, "orientation"), Objects.requireNonNull(angularVelocity, "angularVelocity")));
     }
 
-    /** Sets dimension wind velocity in m/s. */
+    /** Sets fixed dimension wind in m/s and switches off automatic weather wind. */
     public static void setWind(ServerLevel level, Vec3 windMetersPerSecond) {
         Objects.requireNonNull(level, "level");
         Objects.requireNonNull(windMetersPerSecond, "windMetersPerSecond");
         InternalApi.setWind(level, windMetersPerSecond);
     }
 
-    /** Returns the current dimension wind velocity in m/s. */
+    /** Returns the current dimension-wide wind in m/s, without applying the local atmosphere. */
     public static Vec3 getWind(ServerLevel level) {
         Objects.requireNonNull(level, "level");
         return InternalApi.getWind(level);
+    }
+
+    /**
+     * Enables dimension-wide wind driven by Minecraft rain and thunder, with smooth gusts.
+     * Disabling it restores the last fixed wind (zero by default). This setting is off by default
+     * and not persisted; reapply it on level load if desired.
+     */
+    public static void setWeatherWindEnabled(ServerLevel level, boolean enabled) {
+        InternalApi.setWeatherWindEnabled(Objects.requireNonNull(level, "level"), enabled);
+    }
+
+    /** Returns whether automatic weather wind is enabled in this dimension. */
+    public static boolean isWeatherWindEnabled(ServerLevel level) {
+        return InternalApi.isWeatherWindEnabled(Objects.requireNonNull(level, "level"));
+    }
+
+    /**
+     * Samples ambient wind and density at a finite world position. In vacuum the sampled wind is zero.
+     * Does not load chunks. Use this on the server thread before an add-on starts an in-game launch.
+     */
+    public static WindSample sampleWind(ServerLevel level, Vec3 worldPosition) {
+        Objects.requireNonNull(level, "level");
+        Objects.requireNonNull(worldPosition, "worldPosition");
+        if (!Double.isFinite(worldPosition.x) || !Double.isFinite(worldPosition.y) || !Double.isFinite(worldPosition.z)) {
+            throw new IllegalArgumentException("Wind sample position must be finite");
+        }
+        return InternalApi.sampleWind(level, worldPosition);
     }
 
     /** Sets the dimension's craft environment for the next physics step. Reapply it when the level is loaded. */

@@ -74,12 +74,35 @@ final class PhysicsCommands {
                          .then(Commands.argument("side", com.mojang.brigadier.arguments.IntegerArgumentType.integer(2, Bench.MAX_SIDE))
                         .then(Commands.argument("ticks", com.mojang.brigadier.arguments.IntegerArgumentType.integer(20, 6000)).executes(context -> bench(context, false))
                         .then(Commands.literal("water").executes(context -> bench(context, true)))))))
-                .then(vector(Commands.literal("wind").requires(s -> net.minecraft.commands.Commands.LEVEL_GAMEMASTERS.check(s.permissions())), 40.0, (context, value) -> {
-                    WorldPhysics.of(context.getSource().getLevel()).wind(value);
-                    context.getSource().sendSuccess(() -> Component.translatable("message.aerolith.wind",
-                            format(value.x), format(value.y), format(value.z)), true);
-                    return 1;
-                })));
+                .then(windCommand()));
+    }
+
+    private static LiteralArgumentBuilder<CommandSourceStack> windCommand() {
+        var command = Commands.literal("wind")
+                .requires(s -> net.minecraft.commands.Commands.LEVEL_GAMEMASTERS.check(s.permissions()))
+                .executes(context -> showWind(context, false))
+                .then(Commands.literal("weather")
+                        .then(Commands.literal("on").executes(context -> setWeatherWind(context, true)))
+                        .then(Commands.literal("off").executes(context -> setWeatherWind(context, false))));
+        return vector(command, 40.0, (context, value) -> {
+            WorldPhysics.of(context.getSource().getLevel()).wind(value);
+            return showWind(context, true);
+        });
+    }
+
+    private static int setWeatherWind(CommandContext<CommandSourceStack> context, boolean enabled) {
+        WorldPhysics.of(context.getSource().getLevel()).weatherWindEnabled(enabled);
+        context.getSource().sendSuccess(() -> Component.translatable(
+                enabled ? "message.aerolith.wind.weather_on" : "message.aerolith.wind.weather_off"), true);
+        return showWind(context, false);
+    }
+
+    private static int showWind(CommandContext<CommandSourceStack> context, boolean broadcast) {
+        var source = context.getSource();
+        Vec3 value = WorldPhysics.of(source.getLevel()).wind();
+        source.sendSuccess(() -> Component.translatable("message.aerolith.wind",
+                format(value.x), format(value.y), format(value.z)), broadcast);
+        return 1;
     }
 
     private static LiteralArgumentBuilder<CommandSourceStack> vector(LiteralArgumentBuilder<CommandSourceStack> branch, double limit,
