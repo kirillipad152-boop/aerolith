@@ -1,0 +1,93 @@
+name: Aerolith 0.4.27 release verification
+on:
+  push:
+    branches: [release-build/aerolith-0.4.27]
+permissions: {}
+concurrency: aerolith-release-0.4.27
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 84b0fc9082a44d51f375c099d00a64c8b3b872f9
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and verify Linux and Windows natives
+        run: |
+          python -m pip install ziglang==0.17.1
+          rustup target add x86_64-pc-windows-gnu
+          ./gradlew --no-daemon build -PwindowsNatives
+          mkdir -p payload/smoke/dev/aerolith
+          cp build/libs/aerolith-0.4.27.jar payload/aerolith-0.4.27-mc26.3.jar
+          cp build/classes/java/test/dev/aerolith/NativeSmoke.class payload/smoke/dev/aerolith/
+          JAR=payload/aerolith-0.4.27-mc26.3.jar
+          unzip -t "$JAR" natives/linux-x86_64/libaerolith_physics.so natives/windows-x86_64/aerolith_physics.dll
+          (cd payload && sha256sum aerolith-0.4.27-mc26.3.jar > aerolith-0.4.27-mc26.3.jar.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aerolith-0.4.27-release-payload
+          path: payload
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-smoke:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/download-artifact@v4
+        with:
+          name: aerolith-0.4.27-release-payload
+          path: payload
+      - name: Verify the exact release JAR on Windows JVM
+        shell: pwsh
+        run: |
+          $jar = "payload/aerolith-0.4.27-mc26.3.jar"
+          $expected = ((Get-Content "$jar.sha256") -split "\s+")[0]
+          if ((Get-FileHash $jar -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw "SHA-256 mismatch" }
+          java -Xcheck:jni --enable-native-access=ALL-UNNAMED -cp "payload/smoke;$jar" dev.aerolith.NativeSmoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  publish:
+    needs: [build, windows-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: aerolith-0.4.27-release-payload
+          path: payload
+      - name: Publish the verified artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: kirillipad152-boop/aerolith
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/kirillipad152-boop/aerolith/branches/mc-26.3 --jq .commit.sha)" = "84b0fc9082a44d51f375c099d00a64c8b3b872f9"
+          cd payload
+          sha256sum -c aerolith-0.4.27-mc26.3.jar.sha256
+          cat > notes.md <<'EOF'
+          Aerolith for Minecraft 26.3 and NeoForge 26.3.0.118 or newer.
+
+          - Optional weather-driven wind with gradual gusts, stronger in rain and thunderstorms. Use `/aerolith wind weather on` to enable it per dimension.
+          - Add-ons can sample wind and air density with `AerolithApi.sampleWind` and check crosswind before in-game launches. The add-on decides whether to hold a launch.
+          - Includes Linux and Windows x86-64 native libraries. The release JAR passed the Linux build checks and `NativeSmoke` on a Windows JVM.
+          EOF
+          gh release create v0.4.27-mc26.3 aerolith-0.4.27-mc26.3.jar aerolith-0.4.27-mc26.3.jar.sha256 --target "84b0fc9082a44d51f375c099d00a64c8b3b872f9" --title 'Aerolith 0.4.27 for Minecraft 26.3' --notes-file notes.md
