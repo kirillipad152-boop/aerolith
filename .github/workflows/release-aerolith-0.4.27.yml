@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 84b0fc9082a44d51f375c099d00a64c8b3b872f9
+          ref: 321e05d87eb111ef482bb1f5740d68d136689f83
           persist-credentials: false
       - uses: actions/setup-java@v4
         with:
@@ -83,7 +83,7 @@ jobs:
           GH_REPO: kirillipad152-boop/aerolith
         run: |
           set -euo pipefail
-          test "$(gh api repos/kirillipad152-boop/aerolith/branches/mc-26.3 --jq .commit.sha)" = "84b0fc9082a44d51f375c099d00a64c8b3b872f9"
+          test "$(gh api repos/kirillipad152-boop/aerolith/branches/mc-26.3 --jq .commit.sha)" = "321e05d87eb111ef482bb1f5740d68d136689f83"
           cd payload
           sha256sum -c aerolith-0.4.27-mc26.3.jar.sha256
           cat > notes.md <<'EOF'
@@ -93,4 +93,4 @@ jobs:
           - Add-ons can sample wind and air density with `AerolithApi.sampleWind` and check crosswind before in-game launches. The add-on decides whether to hold a launch.
           - Includes Linux and Windows x86-64 native libraries. The release JAR passed the Linux build checks and `NativeSmoke` on a Windows JVM.
           EOF
-          gh release create v0.4.27-mc26.3 aerolith-0.4.27-mc26.3.jar aerolith-0.4.27-mc26.3.jar.sha256 --target "84b0fc9082a44d51f375c099d00a64c8b3b872f9" --title 'Aerolith 0.4.27 for Minecraft 26.3' --notes-file notes.md
+          gh release create v0.4.27-mc26.3 aerolith-0.4.27-mc26.3.jar aerolith-0.4.27-mc26.3.jar.sha256 --target "321e05d87eb111ef482bb1f5740d68d136689f83" --title 'Aerolith 0.4.27 for Minecraft 26.3' --notes-file notes.md

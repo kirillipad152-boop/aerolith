@@ -30,6 +30,8 @@ neoForge {
         }
     }
 
+    // Wind unit tests use Minecraft's Vec3 without booting a game server.
+    addModdingDependenciesTo(sourceSets.test)
     mods {
         aerolith { sourceSet sourceSets.main }
     }
