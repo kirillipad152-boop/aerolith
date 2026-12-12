@@ -22,7 +22,9 @@ import java.util.concurrent.TimeoutException;
 
 import com.google.common.util.concurrent.Uninterruptibles;
 import dev.aerolith.api.AerolithEvents;
+import dev.aerolith.api.Docking;
 import dev.aerolith.api.FlightEnvironment;
+import dev.aerolith.api.FlightTelemetry;
 import dev.aerolith.api.WindSample;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.core.BlockPos;
@@ -53,6 +55,7 @@ public final class WorldPhysics {
     private final ServerLevel level;
     private final FrictionConfig materials;
     private final Terrain terrain;
+    private final CraftDocking docking = new CraftDocking(this);
     final CraftSections sections;
     private final Map<CraftEntity, Body> crafts = new LinkedHashMap<>();
     private final Long2ObjectOpenHashMap<Body> bodies = new Long2ObjectOpenHashMap<>();
@@ -70,6 +73,11 @@ public final class WorldPhysics {
     /** The worker owns the native world during a step; Java craft state is still owned by the server thread. */
     private Future<StepResult> flight;
     private StepResult landed;
+    // Server-owned context of the sole in-flight (or collected, unapplied) result.
+    private long stepSequence;
+    private long submittedGameTick;
+    private Vec3 submittedWind;
+    private FlightEnvironment submittedEnvironment;
     /** Test-only delay for this dimension's next few steps. */
     long testStepDelayMs;
     private int awake;
@@ -99,6 +107,31 @@ public final class WorldPhysics {
 
     private record StepResult(double[] moved, double[] samples) {}
 
+    private record PoseStamp(long step, long sampled, long accepted, Vec3 wind, FlightEnvironment environment) {}
+
+    private static final int TELEMETRY_INTEREST_STEPS = 20;
+    private static final class TelemetryHistory {
+        long watchThrough;
+        Vec3 previousVelocity;
+        Vec3 previousCenterOfMass; // Needed only for a spatially varying field.
+        FlightTelemetry cached;
+
+        void invalidate() {
+            cached = null;
+            previousVelocity = null;
+            previousCenterOfMass = null;
+        }
+
+        void beforeApply(Body body, PoseStamp next) {
+            invalidate();
+            if (body.poseStamp == null || body.poseStamp.step + 1 != next.step || body.poseAsleep) return;
+            previousVelocity = body.craft.comVelocity();
+            if (next.environment.gravity() instanceof FlightEnvironment.PlanetGravity) {
+                previousCenterOfMass = body.craft.worldCenterOfMass();
+            }
+        }
+    }
+
     private static final class Body {
         final CraftEntity craft;
         long id;
@@ -113,6 +146,10 @@ public final class WorldPhysics {
         Grab grab;
         List<AirflowTelemetry.Load> airLoads = List.of();
         long airSampleAt = Long.MIN_VALUE;
+        PoseStamp poseStamp;
+        long invalidPoseThrough = Long.MIN_VALUE;
+        boolean poseAsleep;
+        TelemetryHistory telemetry;
 
         Body(CraftEntity craft) {
             this.craft = craft;
@@ -263,6 +300,122 @@ public final class WorldPhysics {
         return !failed && body != null && body.id != 0 && body.active;
     }
 
+    FlightTelemetry flightTelemetry(CraftEntity craft) {
+        Body body = crafts.get(craft);
+        if (failed || body == null || body.id == 0 || !body.active || craft.anchored() || craft.isRemoved()) return null;
+        if (body.telemetry == null) body.telemetry = new TelemetryHistory();
+        TelemetryHistory history = body.telemetry;
+        history.watchThrough = stepSequence + TELEMETRY_INTEREST_STEPS;
+        PoseStamp stamp = body.poseStamp;
+        if (stamp == null) return null;
+        if (history.cached != null) return history.cached;
+        Vec3 centerOfMass = craft.worldCenterOfMass();
+        Vec3 velocity = craft.comVelocity();
+        Vec3 properAcceleration = null;
+        if (!body.poseAsleep && history.previousVelocity != null) {
+            Vec3 gravity = stamp.environment.gravityAt(centerOfMass);
+            if (history.previousCenterOfMass != null) {
+                gravity = gravity.add(stamp.environment.gravityAt(history.previousCenterOfMass)).scale(0.5);
+            }
+            properAcceleration = velocity.subtract(history.previousVelocity).scale(1.0 / STEP_SECONDS).subtract(gravity);
+        }
+        double density = stamp.environment.airDensityAt(centerOfMass);
+        WindSample wind = density == 0 ? WindSample.VACUUM : new WindSample(stamp.wind, density);
+        Quaternionf rotation = craft.orientation(1f);
+        history.cached = new FlightTelemetry(stamp.step, stamp.sampled, stamp.accepted, centerOfMass,
+                new FlightTelemetry.Rotation(rotation.x, rotation.y, rotation.z, rotation.w),
+                velocity, craft.angularVelocity(), properAcceleration, wind, body.poseAsleep);
+        return history.cached;
+    }
+
+    private void invalidateTelemetry(Body body) {
+        body.poseStamp = null;
+        if (body.telemetry != null) body.telemetry.invalidate();
+        // A step may be collected but not applied yet; its COM/velocity preceded this change.
+        body.invalidPoseThrough = stepSequence;
+    }
+
+    /** Native pose and velocity with impulses issued since the last visible pose included. */
+    double[] stagingState(CraftEntity craft) {
+        Body body = crafts.get(craft);
+        if (failed || world == 0 || body == null || body.id == 0 || !body.active) return null;
+        // The layout is the same as the two-body port query; here only the first pose is consumed.
+        collectStep();
+        return NativePhysics.dockingState(world, body.id, body.id);
+    }
+
+    static boolean isDocked(ServerLevel level, CraftEntity craft) {
+        WorldPhysics physics = LEVELS.get(level);
+        return physics != null && physics.docking.contains(craft);
+    }
+
+    void requireDockingThread() {
+        if (!level.getServer().isSameThread()) throw new IllegalStateException("Docking requires the level's server thread");
+    }
+
+    private Docking.Status dockingPreflight(CraftEntity first, Docking.Port firstPort,
+            CraftEntity second, Docking.Port secondPort) {
+        if (!CraftDocking.validPair(level, first, second)) return Docking.Status.INVALID_CRAFT;
+        if (!CraftDocking.portInReach(first, firstPort) || !CraftDocking.portInReach(second, secondPort)) {
+            return Docking.Status.PORT_OUTSIDE_HULL;
+        }
+        if (first.anchored() || second.anchored()) return Docking.Status.INACTIVE;
+        if (docking.connected(first, second)) return Docking.Status.ALREADY_CONNECTED;
+        return null;
+    }
+
+    Docking.Result tryDock(CraftEntity first, Docking.Port firstPort, CraftEntity second, Docking.Port secondPort,
+            Docking.Limits limits) {
+        requireDockingThread();
+        var blocked = dockingPreflight(first, firstPort, second, secondPort);
+        if (blocked != null) return CraftDocking.result(blocked, null, null);
+        try {
+            // Decisions may not use the published entity pose: the worker or a queued impulse could already have moved it.
+            finishPoseBeforeHullEdit();
+            // The post-step event can call add-ons that anchor, edit, dock or remove these craft.
+            blocked = dockingPreflight(first, firstPort, second, secondPort);
+            if (blocked != null) return CraftDocking.result(blocked, null, null);
+            Body a = crafts.get(first), b = crafts.get(second);
+            if (failed || world == 0) return CraftDocking.result(Docking.Status.ENGINE_UNAVAILABLE, null, null);
+            if (a == null || b == null || a.id == 0 || b.id == 0 || !a.active || !b.active) {
+                return CraftDocking.result(Docking.Status.INACTIVE, null, null);
+            }
+            double[] state = NativePhysics.dockingState(world, a.id, b.id);
+            var sample = CraftDocking.measure(CraftDocking.Pose.nativeState(state, 0), firstPort,
+                    CraftDocking.Pose.nativeState(state, 16), secondPort);
+            Docking.Status status = CraftDocking.gate(sample, limits);
+            if (status != Docking.Status.CAPTURED) return CraftDocking.result(status, sample, null);
+            Vec3 midpoint = sample.firstPoint().lerp(sample.secondPoint(), 0.5);
+            long id = NativePhysics.addDock(world, a.id, b.id, midpoint.x, midpoint.y, midpoint.z);
+            wakeForDocking(first);
+            wakeForDocking(second);
+            return CraftDocking.result(status, sample, docking.add(first, second, id));
+        } catch (RuntimeException | LinkageError failure) {
+            fail(failure);
+            return CraftDocking.result(Docking.Status.ENGINE_UNAVAILABLE, null, null);
+        }
+    }
+
+    void releaseDock(long id, CraftEntity first, CraftEntity second) {
+        if (world == 0) return;
+        try {
+            collectStep();
+            NativePhysics.removeDock(world, id);
+            wakeForDocking(first);
+            wakeForDocking(second);
+        } catch (RuntimeException | LinkageError failure) {
+            fail(failure);
+        }
+    }
+
+    private void wakeForDocking(CraftEntity craft) {
+        Body body = crafts.get(craft);
+        if (body != null) {
+            body.asleep = false;
+            body.checkAt = 0;
+        }
+    }
+
     boolean ready() {
         if (failed) return false;
         try {
@@ -347,6 +500,7 @@ public final class WorldPhysics {
         if (speed > craft.flightSpeedLimit()) setSpeedLimit(craft, Math.min(speed, Double.MAX_VALUE));
         collectStep();
         NativePhysics.setLinearVelocity(world, body.id, velocity.x, velocity.y, velocity.z);
+        invalidateTelemetry(body);
         body.asleep = false;
         return true;
     }
@@ -392,6 +546,7 @@ public final class WorldPhysics {
         try {
             collectStep();
             NativePhysics.setExtraMass(world, body.id, craft.extraParts());
+            invalidateTelemetry(body);
             return true;
         } catch (RuntimeException | LinkageError failure) {
             fail(failure);
@@ -604,10 +759,13 @@ public final class WorldPhysics {
         airWatches.remove(body);
         body.airLoads = List.of();
         body.airSampleAt = Long.MIN_VALUE;
+        invalidateTelemetry(body);
         if (body.id != 0) {
             collectStep();
+            docking.removeFor(body.craft);
+            // A native failure during unlink can have already closed the world.
             bodies.remove(body.id);
-            if (world != 0) NativePhysics.removeBody(world, body.id);
+            if (world != 0 && body.id != 0) NativePhysics.removeBody(world, body.id);
             body.id = 0;
         }
         body.checkAt = 0;
@@ -757,6 +915,10 @@ public final class WorldPhysics {
         Vec3 steppingWind = wind();
         long[] watches = airWatches.isEmpty() ? NativePhysics.NO_WATCHES : airWatches.stream().mapToLong(body -> body.id).toArray();
         airWatches.clear();
+        stepSequence++;
+        submittedGameTick = now;
+        submittedWind = steppingWind;
+        submittedEnvironment = appliedEnvironment;
         // Juno 0.1.0 hooks this exact submit(Callable) in tick() to apply pulls before the worker starts.
         flight = STEPPER.submit(() -> step(steppingWorld, steppingWind, delay, watches));
         if (SYNC) {
@@ -804,12 +966,24 @@ public final class WorldPhysics {
         }
         awake = moved.length / NativePhysics.RECORD;
         long applyStart = Perf.begin();
+        PoseStamp stamp = moved.length == 0 ? null
+                : new PoseStamp(stepSequence, submittedGameTick, now, submittedWind, submittedEnvironment);
         for (int i = 0; i < moved.length; i += NativePhysics.RECORD) {
             Body body = bodies.get((long) moved[i]);
             if (body == null || body.craft.isRemoved()) continue;
             body.asleep = moved[i + NativePhysics.RECORD - 1] != 0;
             body.checkAt = now + REST_CHECK_TICKS;
+            // Non-watched bodies pay only for one shared stamp and a few primitive writes.
+            boolean record = stamp.step > body.invalidPoseThrough;
+            if (record && body.telemetry != null) {
+                if (body.telemetry.watchThrough >= stamp.step) body.telemetry.beforeApply(body, stamp);
+                else body.telemetry = null;
+            }
             body.craft.applyNative(moved, i + 1);
+            if (record && stamp.step > body.invalidPoseThrough) {
+                body.poseAsleep = body.asleep;
+                body.poseStamp = stamp;
+            }
         }
         Perf.end("server.apply", applyStart);
         AerolithEvents.dispatchPostStep(level);
@@ -946,6 +1120,7 @@ public final class WorldPhysics {
         // The native world is gone, so every craft must be registered again when it comes back.
         for (Body body : crafts.values()) {
             body.id = 0;
+            invalidateTelemetry(body);
             body.active = true;
             body.asleep = false;
             body.checkAt = 0;
@@ -977,6 +1152,7 @@ public final class WorldPhysics {
             // The world is being discarded; a failed step has no pose to keep.
         }
         landed = null;
+        docking.clear();
         airWatches.clear();
         for (Body body : crafts.values()) {
             release(body);

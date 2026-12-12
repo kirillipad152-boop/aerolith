@@ -20,6 +20,7 @@ use environment::Environment;
 mod bridge;
 mod contacts;
 mod crafts;
+mod docking;
 mod environment;
 mod fluids;
 mod free_flight;
@@ -252,6 +253,7 @@ struct Craft {
     shadow: Option<fluids::Shadow>,
     air_loads: Vec<fluids::AirLoad>,
     frozen: Option<RigidBodyVelocity>,
+    dock_count: usize,
     throttle: f64,
     /// How far the flaps are down, from 0 to 1.
     flaps: f64,
@@ -355,6 +357,7 @@ struct World {
     broad_phase: BroadPhaseMultiSap,
     narrow_phase: NarrowPhase,
     impulse_joints: ImpulseJointSet,
+    docks: BTreeMap<i64, docking::Dock>,
     multibody_joints: MultibodyJointSet,
     ccd: CCDSolver,
 }
@@ -509,6 +512,7 @@ impl World {
             thrusters: thrusters.into_boxed_slice(),
             air_loads: Vec::new(),
             frozen: None,
+            dock_count: 0,
             throttle: 0.0,
             flaps: 0.0,
             angular_target: Vec3::zeros(),
@@ -555,6 +559,7 @@ impl World {
     }
 
     fn remove_body(&mut self, id: i64) -> Result<()> {
+        self.remove_docks_for(id);
         let craft = self
             .crafts
             .remove(id)

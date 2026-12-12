@@ -28,6 +28,10 @@ final class NativePhysics {
     /** Sets the mass added on top of the hull's own: records of center, half extents and density, none to remove it. */
     static native void setExtraMass(long world, long body, double[] masses);
     static native void removeBody(long world, long body);
+    // Two pose records, each followed by the world COM, independent of movement and sleep.
+    static native double[] dockingState(long world, long first, long second);
+    static native long addDock(long world, long first, long second, double x, double y, double z);
+    static native void removeDock(long world, long dock);
     static native void setActive(long world, long body, boolean active);
     // Gravity tag and vector, planet radius and gravity, air density/reference altitude/scale, water density, optional vacuum altitude.
     static native void setEnvironment(long world, double[] configuration);

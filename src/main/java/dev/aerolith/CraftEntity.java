@@ -462,6 +462,14 @@ public final class CraftEntity extends Entity {
 
     /** Replaces the blocks of a live craft, keeping its momentum. */
     void edit(List<CraftBlock> blocks, List<CraftBlock> fluids) {
+        edit(blocks, fluids, false);
+    }
+
+    void editAfterStage(List<CraftBlock> blocks, List<CraftBlock> fluids) {
+        edit(blocks, fluids, true);
+    }
+
+    private void edit(List<CraftBlock> blocks, List<CraftBlock> fluids, boolean preserveStagingSpeed) {
         pendingAim.clear();
         long begun = Perf.begin();
         Hull next = new Hull(blocks, fluids);
@@ -475,6 +483,9 @@ public final class CraftEntity extends Entity {
         motion[7] = velocity.x;
         motion[8] = velocity.y;
         motion[9] = velocity.z;
+        if (preserveStagingSpeed && speed() > flightSpeedLimit()) {
+            recordFlightSpeedLimit(Math.nextUp(speed()));
+        }
         reapplyPosition();
         if (level() instanceof ServerLevel server) {
             begun = Perf.begin();
@@ -716,6 +727,7 @@ public final class CraftEntity extends Entity {
 
     /** A piece that broke off keeps the mass its blocks held. */
     void inheritExtraMass(CraftEntity parent, Collection<CraftBlock> blocks) {
+        extraMass.clear();
         for (CraftBlock block : blocks) {
             double kg = parent.extraMass.get(block.offset().asLong());
             if (kg > 0.0 && holdsMass(block.offset())) extraMass.put(block.offset().asLong(), kg);
@@ -1057,6 +1069,18 @@ public final class CraftEntity extends Entity {
 
     Vec3 velocityAt(Vec3 world) {
         return comVelocity().add(angularVelocity().cross(world.subtract(worldCenterOfMass())));
+    }
+
+    /** Carries the existing native velocity field, including changes not exposed in the last published pose. */
+    void stageNativeVelocity(double[] state) {
+        Vec3 linear = new Vec3(state[7], state[8], state[9]);
+        Vec3 spin = new Vec3(state[10], state[11], state[12]);
+        Vec3 originalCenter = new Vec3(state[13], state[14], state[15]);
+        Vec3 velocity = linear.add(spin.cross(worldCenterOfMass().subtract(originalCenter)));
+        motion[7] = velocity.x;
+        motion[8] = velocity.y;
+        motion[9] = velocity.z;
+        System.arraycopy(state, 10, motion, 10, 3);
     }
 
     /** Starts a piece that broke off {@code parent}: same pose, and each point moves as it did on the parent. */

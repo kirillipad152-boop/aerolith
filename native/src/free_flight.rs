@@ -50,7 +50,7 @@ impl Flight {
             let bounds = Aabb::from_half_extents(center, Vec3::repeat(reach));
             let stationary_vacuum =
                 vacuum && body.vels().is_zero() && craft.throttle == 0. && craft.loads.is_empty();
-            let free = craft.frozen.is_none() && !body.is_sleeping() && !stationary_vacuum
+            let free = craft.dock_count == 0 && craft.frozen.is_none() && !body.is_sleeping() && !stationary_vacuum
                 && !ground.may_overlap(bounds.mins.coords, bounds.maxs.coords)
                 // Wet hulls retain the original integration and sleep behavior.
                 && !(environment.water_density > 0. && water.near(center.coords, reach));

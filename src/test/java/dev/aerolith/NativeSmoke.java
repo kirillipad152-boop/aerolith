@@ -73,6 +73,7 @@ final class NativeSmoke {
             }
             NativePhysics.removeBody(world, panel);
             checkExtraMass(world);
+            checkDocking(world);
             checkGas();
             checkCapacity(world);
         } finally {
@@ -104,6 +105,42 @@ final class NativeSmoke {
             // The body keeps what it had.
         }
         NativePhysics.removeBody(world, body);
+        NativePhysics.setEnvironment(world, new double[] {0, 0, -9.81, 0, 0, 0, 1.225, 0, 0, 1_000});
+    }
+
+    /** The same combined JAR must expose the docking JNI on every verified platform. */
+    private static void checkDocking(long world) {
+        NativePhysics.setEnvironment(world, new double[10]);
+        double[] pose = {0, 100, 0, 0, 0, 0, 1, 0.25, 0, 0, 0, 0, 0};
+        double[] box = {0, 0, 0, .5, .5, .5, .65, 0};
+        double[] mass = {0, 0, 0, .5, .5, .5, 500};
+        double[] empty = {};
+        long first = NativePhysics.addBody(world, pose, box, empty, mass, empty);
+        pose[0] = 20;
+        long second = NativePhysics.addBody(world, pose, box, empty, mass, empty);
+        NativePhysics.step(world, 0, 0, 0);
+        double[] before = NativePhysics.dockingState(world, first, second);
+        if (before.length != 32) throw new AssertionError("Wrong length for the native docking state");
+        long link = NativePhysics.addDock(world, first, second, (before[0] + before[16]) * 0.5, 100, 0);
+        if (link == 0 || !java.util.Arrays.equals(before, NativePhysics.dockingState(world, first, second))) {
+            throw new AssertionError("Native docking capture unexpectedly changed the pose");
+        }
+        NativePhysics.setLinearVelocity(world, first, 1.25, 0, 0);
+        for (int step = 0; step < 10; step++) NativePhysics.step(world, 0, 0, 0);
+        double[] linked = NativePhysics.dockingState(world, first, second);
+        if (Math.abs(linked[7] - 0.75) > 1e-5 || Math.abs(linked[23] - 0.75) > 1e-5
+                || Math.abs(linked[16] - linked[0] - 20) > 1e-5) {
+            throw new AssertionError("Native docking did not couple equal masses");
+        }
+        NativePhysics.removeDock(world, link);
+        NativePhysics.setLinearVelocity(world, first, 1.5, 0, 0);
+        NativePhysics.step(world, 0, 0, 0);
+        double[] detached = NativePhysics.dockingState(world, first, second);
+        if (Math.abs(detached[7] - 1.5) > 1e-5 || Math.abs(detached[23] - 0.75) > 1e-5) {
+            throw new AssertionError("Removing the native docking link did not separate the bodies");
+        }
+        NativePhysics.removeBody(world, first);
+        NativePhysics.removeBody(world, second);
         NativePhysics.setEnvironment(world, new double[] {0, 0, -9.81, 0, 0, 0, 1.225, 0, 0, 1_000});
     }
 

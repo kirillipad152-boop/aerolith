@@ -2678,3 +2678,34 @@ fn a_body_built_with_extra_mass_matches_one_that_was_given_it_later() {
 
 #[path = "tests/contact_bench.rs"]
 mod contact_bench;
+
+#[test]
+fn docking_wakes_and_keeps_linked_bodies_out_of_independent_flight() {
+    let mut world = World::default();
+    world.set_environment(Environment::parse(&[0.; 10]).unwrap());
+    for (id, x) in [(1, 0.), (2, 20.)] {
+        world.add_uniform(id, &state(x, 100., 0.), &CUBE, &[]).unwrap();
+    }
+    world.set_linear_velocity(1, Vec3::new(0.25, 0., 0.)).unwrap();
+    world.set_linear_velocity(2, Vec3::new(0.25, 0., 0.)).unwrap();
+    world.advance(ZERO).unwrap();
+    assert!(world.crafts.values().all(|c| !world.bodies[c.handle].is_enabled()));
+    let before = world.docking_state(1, 2).unwrap();
+    world.add_dock(10, 1, 2, Vec3::new(10., 100., 0.)).unwrap();
+    assert_eq!(before, world.docking_state(1, 2).unwrap(), "capture is not a teleport");
+    world.set_linear_velocity(1, Vec3::new(1.25, 0., 0.)).unwrap();
+    for _ in 0..10 {
+        world.advance(ZERO).unwrap();
+        assert!(world.crafts.values().all(|c| world.bodies[c.handle].is_enabled()));
+    }
+    let linked = world.docking_state(1, 2).unwrap();
+    near(linked[7], 0.75, 1.0e-5);
+    near(linked[23], 0.75, 1.0e-5);
+    near(linked[16] - linked[0], 20., 1.0e-5);
+    world.remove_body(1).unwrap();
+    assert_eq!(world.crafts[&2].dock_count, 0);
+    assert!(world.docks.is_empty());
+    assert_eq!(world.impulse_joints.len(), 0);
+    world.advance(ZERO).unwrap();
+    assert!(!world.bodies[world.crafts[&2].handle].is_enabled());
+}

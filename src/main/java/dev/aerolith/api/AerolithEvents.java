@@ -60,7 +60,29 @@ public final class AerolithEvents {
         @Nullable public ServerPlayer actor() { return actor; }
     }
 
-    /** Fired on {@code NeoForge.EVENT_BUS} when a disconnected fragment breaks off an existing craft. */
+
+    /** Cancellable protection hook for an explicit stage request, before any blocks are moved. */
+    public static final class CraftStageEvent extends Event implements ICancellableEvent {
+        private final ServerLevel level;
+        private final CraftHandle parent;
+        private final java.util.Set<net.minecraft.core.BlockPos> fragmentOffsets;
+        @Nullable private final ServerPlayer actor;
+
+        public CraftStageEvent(ServerLevel level, CraftHandle parent,
+                java.util.Set<net.minecraft.core.BlockPos> fragmentOffsets, @Nullable ServerPlayer actor) {
+            this.level = level;
+            this.parent = parent;
+            this.fragmentOffsets = java.util.Set.copyOf(fragmentOffsets);
+            this.actor = actor;
+        }
+
+        public ServerLevel level() { return level; }
+        public CraftHandle parent() { return parent; }
+        public java.util.Set<net.minecraft.core.BlockPos> fragmentOffsets() { return fragmentOffsets; }
+        @Nullable public ServerPlayer actor() { return actor; }
+    }
+
+    /** Fired after a fragment breaks off or an explicit split commits, with both pieces still in the level. */
     public static final class CraftSplitEvent extends Event {
         private final ServerLevel level;
         private final CraftHandle parent;

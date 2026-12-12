@@ -46,6 +46,17 @@ public interface CraftHandle {
 
     double spin();
 
+    /**
+     * Most recently accepted physics telemetry, or null on the client, before the next
+     * valid pose is available, or for an inactive, removed, or unregistered craft. Does
+     * not block the server thread. Sleeping bodies may not send new poses: check age
+     * rather than assuming this call returns fresh data. Reading periodically (at least
+     * once per second) enables the consecutive-frame load estimate without collecting
+     * extra kinematics for crafts no add-on is watching.
+     */
+    @Nullable
+    default FlightTelemetry flightTelemetry() { return null; }
+
     /** Total mass in kg: the blocks and everything put into them with {@link #setAdditionalMass}. */
     double mass();
 

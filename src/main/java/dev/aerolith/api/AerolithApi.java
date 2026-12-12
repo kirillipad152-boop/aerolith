@@ -93,11 +93,75 @@ public final class AerolithApi {
         return Optional.ofNullable(InternalApi.createFromBlocks(level, blocks, worldOrigin, owner));
     }
 
+    /**
+     * Separates the specified craft-local cells into a second dynamic craft without changing their pose or
+     * instantaneous world point velocities. Both pieces need a solid connected hull. Include any free liquid cells
+     * that should move; neither piece may leave its liquid outside its hull bounds. Block data and added mass follow
+     * the selected cells. Does not apply a separation impulse; a caller can apply paired impulses after the event.
+     * The original keeps its handle and local coordinate frame. Empty means refused (invalid partition, busy or
+     * occupied craft, a live docking link, protection veto, or insufficient capacity). Available only on the owning
+     * Minecraft server thread.
+     * Pass the player for player actions; null denotes a trusted server-side automation, not an anonymous player.
+     */
+    public static Optional<CraftHandle> stage(CraftHandle craft, java.util.Set<BlockPos> fragmentOffsets,
+            @Nullable ServerPlayer actor) {
+        return Optional.ofNullable(InternalApi.stage(Objects.requireNonNull(craft, "craft"),
+                Objects.requireNonNull(fragmentOffsets, "fragmentOffsets"), actor));
+    }
+
     /** Docks a near-stationary craft back into world blocks. */
     public static boolean disassemble(ServerLevel level, CraftHandle craft, @Nullable ServerPlayer actor) {
         Objects.requireNonNull(level, "level");
         Objects.requireNonNull(craft, "craft");
         return InternalApi.disassemble(level, craft, actor);
+    }
+
+    /**
+     * Restores a parked craft to normal world blocks without the legacy assembler's position/orientation snapping.
+     * Call on the server thread. The craft must be anchored, have no rider, be released from the tow staff,
+     * and be upright within two degrees of a quarter-turn about Y. Each restored block center must be within
+     * 0.125 blocks of its exact destination. Target cells and their neighbors must be loaded. Existing world cells,
+     * including water, are never replaced. Supported block states are rotated, and block entity NBT/inventories are
+     * kept. A craft with loose plot fluid or engine-only added mass is refused instead of discarding it.
+     *
+     * <p>As with {@link #disassemble}, the actor must have ownership or operator authority and pass world protection checks.
+     * A null actor uses NeoForge's Minecraft fake player. Denials never consume the craft; the result can include the
+     * offending world position. Vanilla placement and support rules still apply after conversion.
+     */
+    public static DephysicalizeResult tryDephysicalize(ServerLevel level, CraftHandle craft,
+            @Nullable ServerPlayer actor) {
+        return InternalApi.tryDephysicalize(Objects.requireNonNull(level, "level"),
+                Objects.requireNonNull(craft, "craft"), actor);
+    }
+
+    /**
+     * Preview two craft ports from the last published poses (server thread). Does not wait for physics or load chunks.
+     * An empty result means the pair or a port is invalid, not that capture was refused by the speed/angle limits.
+     */
+    public static Optional<Docking.Sample> sampleDocking(ServerLevel level, CraftHandle first, Docking.Port firstPort,
+            CraftHandle second, Docking.Port secondPort) {
+        return Optional.ofNullable(InternalApi.sampleDocking(Objects.requireNonNull(level, "level"),
+                Objects.requireNonNull(first, "first craft"), Objects.requireNonNull(firstPort, "first port"),
+                Objects.requireNonNull(second, "second craft"), Objects.requireNonNull(secondPort, "second port")));
+    }
+
+    /**
+     * Experimental capture on the server thread. Rechecks authoritative physics, so it can wait for an in-flight
+     * physics step; use this for a capture request, not per-tick telemetry. Both craft must be active in the same level.
+     * Neither pose is snapped or merged, and ordinary collisions stay enabled. The solver transfers momentum as it
+     * constrains the pair after capture. An add-on owns port definitions, permissions, and any saved re-docking logic.
+     */
+    public static Docking.Result tryDockCrafts(ServerLevel level, CraftHandle first, Docking.Port firstPort,
+            CraftHandle second, Docking.Port secondPort, Docking.Limits limits) {
+        return InternalApi.tryDockCrafts(Objects.requireNonNull(level, "level"),
+                Objects.requireNonNull(first, "first craft"), Objects.requireNonNull(firstPort, "first port"),
+                Objects.requireNonNull(second, "second craft"), Objects.requireNonNull(secondPort, "second port"),
+                Objects.requireNonNull(limits, "limits"));
+    }
+
+    /** True when the craft has at least one live experimental craft-to-craft joint (server thread). */
+    public static boolean isDocked(CraftHandle craft) {
+        return InternalApi.isDocked(Objects.requireNonNull(craft, "craft"));
     }
 
     /**

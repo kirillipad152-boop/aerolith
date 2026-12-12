@@ -118,6 +118,8 @@ final class GameTests {
         add("exhaustaffectsplayersbetweenflowaxes", "aerolith_exhaust_volume", 60, false, ExhaustGameTests::exhaustActsBetweenLines);
         add("exhaustrespondstoatmospheredensity", "aerolith_exhaust_density", 60, false, ExhaustGameTests::exhaustRespondsToAtmosphere);
         add("windsampling", "aerolith_exhaust_density", 60, false, WindGameTests::windSampling);
+        add("flighttelemetryacceptedstateandstaleness", "aerolith_flight_telemetry", 120, false,
+                FlightTelemetryGameTests::acceptedStateAndStaleness);
         add("addedmassmovesthecenterofmasswithoutrebuildingthehull", "aerolith_mass_1", 100, false, MassGameTests::addedMassMovesTheCenterOfMassWithoutRebuildingTheHull);
         add("theengineweighswhattheapisays", "aerolith_mass_2", 100, false, MassGameTests::theEngineWeighsWhatTheApiSays);
         add("everypointofamovingcraftkeepsitsvelocitywhenthemasschanges", "aerolith_mass_3", 100, false, MassGameTests::everyPointOfAMovingCraftKeepsItsVelocityWhenTheMassChanges);
@@ -125,6 +127,20 @@ final class GameTests {
         add("addedmassgoeswithitsblockwhenapiecebreaksoff", "aerolith_mass_5", 100, false, MassGameTests::addedMassGoesWithItsBlockWhenAPieceBreaksOff);
         add("addedmassissavedwiththecraft", "aerolith_mass_6", 100, false, MassGameTests::addedMassIsSavedWithTheCraft);
         add("changingthemasscostsmicroseconds", "aerolith_mass_7", 100, false, MassGameTests::changingTheMassCostsMicroseconds);
+        add("stagepreservesrotatingmotionandcargo", "aerolith_stage", 80, false, CraftStagingGameTests::motionAndCargo);
+        add("stagevetoesleaveitsplotintact", "aerolith_stage_refusal", 80, false, CraftStagingGameTests::refusal);
+        add("dephysicalizerotatesandkeepsinventory", "aerolith_dephysicalize", 40, false,
+                DephysicalizeGameTests::rotatedBlocksKeepTheirInventory);
+        add("dephysicalizerejectsunsafeplacements", "aerolith_dephysicalize", 40, false,
+                DephysicalizeGameTests::unsafeRestorationLeavesCraftAndWorldIntact);
+        add("dephysicalizevetoisatomic", "aerolith_dephysicalize", 40, false,
+                DephysicalizeGameTests::protectionVetoRollsBackStagedBlocksAndInventory);
+        add("dephysicalizeoperatorcommand", "aerolith_dephysicalize", 40, false,
+                DephysicalizeGameTests::operatorCommandRestoresParkedCraft);
+        add("stagepreservesunpublishedvelocity", "aerolith_stage_refusal", 80, false, CraftStagingGameTests::immediateVelocity);
+        add("dockingjointssharesmomentumandreleases", "aerolith_docking_momentum", 100, false, CraftDockingGameTests::jointsShareMomentumAndRelease);
+        add("dockinglinksremovedonbodyrebuildanddiscard", "aerolith_docking_cleanup", 100, false, CraftDockingGameTests::removesLinksOnBodyReplacementAndDiscard);
+        add("junocraftfullphysicslifecycle", "aerolith_juno_api", 100, false, JunoLifecycleGameTests::stagedDockedMeasuredAndRestored);
         FUNCTIONS.register(bus);
         bus.addListener(GameTests::registerInstances);
     }

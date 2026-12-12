@@ -4,11 +4,17 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
+import java.util.function.BooleanSupplier;
+
+import dev.aerolith.api.DephysicalizeResult;
+import dev.aerolith.api.DephysicalizeResult.Status;
 
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -31,6 +37,10 @@ final class StructureTransfer {
 
     /** A block to turn into another, with the block entity data it has and the data it should get. */
     private record Change(BlockPos pos, BlockState before, BlockState after, CompoundTag beforeEntity, CompoundTag afterEntity) {}
+
+    private static final ScopedValue<Boolean> DOCKING = ScopedValue.newInstance();
+    private static final double MAX_CELL_SNAP = 0.125;
+    private static final float MIN_QUARTER_TURN_DOT = (float) Math.cos(Math.toRadians(1.0));
 
     private static final long MAX_SCAN = (long) (2 * PlotGrid.REACH + 1) * (2 * PlotGrid.REACH + 1) * (2 * PlotGrid.REACH + 1);
 
@@ -180,7 +190,7 @@ final class StructureTransfer {
         Plots.write(plot, origin, moved);
         craft.start(Vec3.atCenterOf(anchor), player.getUUID(), id, origin, chunks);
         // Discarding the craft clears the plot again, so a failure here leaves nothing behind.
-        if (!level.addFreshEntity(craft) || !physics.bind(craft) || !replace(level, removals, null, craft)) {
+        if (!level.addFreshEntity(craft) || !physics.bind(craft) || replace(level, removals, null, craft, null) != null) {
             craft.discard();
             AssemblerItem.message(player, "failed");
             return null;
@@ -217,62 +227,152 @@ final class StructureTransfer {
     }
 
     static boolean dock(ServerLevel level, ServerPlayer player, CraftEntity craft) {
-        if (!craft.canEdit(player)) {
-            AssemblerItem.message(player, "owner");
-            return false;
+        DephysicalizeResult result = dock(level, player, craft, false);
+        switch (result.status()) {
+            case RESTORED -> AssemblerItem.message(player, "recovered");
+            case INVALID_CRAFT, BUSY, FAILED -> AssemblerItem.message(player, "failed");
+            case OCCUPIED -> AssemblerItem.message(player, "occupied");
+            case NOT_PARKED -> AssemblerItem.message(player, "stationary");
+            case OBSTRUCTED -> AssemblerItem.at(player, "obstructed", result.position());
+            case UNLOADED -> AssemblerItem.at(player, "unloaded", result.position());
+            case PERMISSION_DENIED -> {
+                if (result.position() == null) AssemblerItem.message(player, "owner");
+                else AssemblerItem.at(player, "permission", result.position());
+            }
+            default -> { }
+        }
+        return result.succeeded();
+    }
+
+    static DephysicalizeResult dephysicalize(ServerLevel level, ServerPlayer player, CraftEntity craft) {
+        return dock(level, player, craft, true);
+    }
+
+    private static DephysicalizeResult dock(ServerLevel level, ServerPlayer player, CraftEntity craft, boolean strict) {
+        if (DOCKING.isBound()) return result(Status.BUSY);
+        return ScopedValue.where(DOCKING, true).call(() -> prepareDock(level, player, craft, strict));
+    }
+
+    private static DephysicalizeResult prepareDock(ServerLevel level, ServerPlayer player, CraftEntity craft, boolean strict) {
+        if (craft.isRemoved() || craft.level() != level || player.level() != level) return result(Status.INVALID_CRAFT);
+        if (!craft.canEdit(player)) return result(Status.PERMISSION_DENIED);
+        if (strict) {
+            var guard = parked(craft);
+            if (guard != null) return result(guard);
         }
         if (NeoForge.EVENT_BUS.post(new dev.aerolith.api.AerolithEvents.CraftDisassembleEvent(
-                level, InternalApi.handle(craft), player)).isCanceled()) {
-            return false;
-        }
-        if (craft.isVehicle()) {
-            AssemblerItem.message(player, "occupied");
-            return false;
-        }
-        if (craft.speed() > 0.6 || craft.spin() > 0.45) {
-            AssemblerItem.message(player, "stationary");
-            return false;
+                level, InternalApi.handle(craft), player)).isCanceled()) return result(Status.VETOED);
+        if (craft.isVehicle()) return result(Status.OCCUPIED);
+        if (strict) {
+            var guard = parked(craft);
+            if (guard != null) return result(guard);
+        } else if (craft.speed() > 0.6 || craft.spin() > 0.45) {
+            return result(Status.NOT_PARKED);
         }
         ServerLevel plot = craft.plotLevel();
-        if (plot == null || craft.hull() == null) {
-            AssemblerItem.message(player, "failed");
-            return false;
-        }
-        // Make sure the hull and the blocks agree before they are copied out.
+        if (plot == null || craft.hull() == null) return result(Status.INVALID_CRAFT);
+        // Existing pending plot edits must be reflected in the hull and synchronized before copying.
         craft.settle();
+        if (craft.isRemoved() || craft.hull() == null) return result(Status.INVALID_CRAFT);
+        if (strict && craft.extraMass() != 0.0) return result(Status.EXTRA_MASS);
+
+        Vec3 origin = craft.position();
+        var orientation = craft.orientation(1.0f);
         BlockPos anchor = dockingAnchor(craft);
         Rotation rotation = dockingRotation(craft);
+        if (strict && (!quarterTurnAligned(orientation, rotation)
+                || !(origin.distanceToSqr(Vec3.atCenterOf(anchor)) <= MAX_CELL_SNAP * MAX_CELL_SNAP))) {
+            return new DephysicalizeResult(Status.MISALIGNED, anchor);
+        }
         List<Change> placements = new ArrayList<>();
+        List<Plots.Moved> sources = strict ? new ArrayList<>() : List.of();
         for (var cell : craft.cells().entrySet()) {
-            // Fluid that was poured into the craft is not carried back into the world.
-            if (CraftEntity.isFluid(cell.getValue())) continue;
-            BlockPos pos = anchor.offset(cell.getKey().rotate(rotation));
-            if (!accessible(level, player, pos)) return false;
+            BlockPos offset = cell.getKey();
+            BlockPos pos = anchor.offset(offset.rotate(rotation));
+            if (CraftEntity.isFluid(cell.getValue())) {
+                // Legacy recovery leaves plot fluid behind. Strict conversion will never silently discard it.
+                if (strict) return new DephysicalizeResult(Status.LOOSE_FLUID, pos);
+                continue;
+            }
+            if (strict) {
+                Vec3 local = new Vec3(offset.getX(), offset.getY(), offset.getZ());
+                Vec3 actual = origin.add(Hull.rotate(orientation, local));
+                if (!(actual.distanceToSqr(Vec3.atCenterOf(pos)) <= MAX_CELL_SNAP * MAX_CELL_SNAP)) {
+                    return new DephysicalizeResult(Status.MISALIGNED, pos);
+                }
+            }
+            Status access = availability(level, player, pos);
+            if (access != null) return new DephysicalizeResult(access, pos);
+            if (strict && ((Plots.isPlot(level) && Plots.inGrid(pos))
+                    || (pos.getX() & 15) == 0 && !WorldPhysics.chunkLoaded(level, pos.west())
+                    || (pos.getX() & 15) == 15 && !WorldPhysics.chunkLoaded(level, pos.east())
+                    || (pos.getZ() & 15) == 0 && !WorldPhysics.chunkLoaded(level, pos.north())
+                    || (pos.getZ() & 15) == 15 && !WorldPhysics.chunkLoaded(level, pos.south()))) {
+                return new DephysicalizeResult(Status.UNLOADED, pos);
+            }
             BlockState prior = level.getBlockState(pos);
             BlockState restored = cell.getValue().rotate(rotation);
-            if (!prior.isAir() || !Materials.fenceLike(restored) && obstructed(level, craft, pos, restored)) {
-                AssemblerItem.at(player, "obstructed", pos);
-                return false;
+            if (!prior.isAir()
+                    || strict && HullCollisions.overlapsCraft(level, new AABB(pos).deflate(0.01), craft)
+                    || !Materials.fenceLike(restored) && obstructed(level, craft, pos, restored)) {
+                return new DephysicalizeResult(Status.OBSTRUCTED, pos);
             }
-            placements.add(new Change(pos, prior, restored, null, Plots.capture(plot, craft.plotPos(cell.getKey()), cell.getKey()).entity()));
+            Plots.Moved source = Plots.capture(plot, craft.plotPos(offset), offset);
+            if (strict) {
+                if (source.state() != cell.getValue() || source.state().hasBlockEntity() != (source.entity() != null)) {
+                    return new DephysicalizeResult(Status.FAILED, pos);
+                }
+                sources.add(source);
+            }
+            placements.add(new Change(pos, prior, restored, null, source.entity()));
         }
-        // The other way round: a wire put down before its floor would break when it tells its neighbours.
         placements.sort(Comparator.comparingInt(change -> Materials.hasCollision(change.after()) ? 0 : 1));
-        boolean placed;
+        BooleanSupplier verify = strict ? () -> {
+            // Placement listeners may interact with the source. Never discard newer data than we copied.
+            if (parked(craft) != null || craft.level() != level || craft.plotLevel() != plot || craft.extraMass() != 0.0
+                    || !origin.equals(craft.position()) || !orientation.equals(craft.orientation(1.0f))
+                    || craft.cells().size() != sources.size()) return false;
+            for (Plots.Moved source : sources) {
+                BlockPos from = craft.plotPos(source.offset());
+                if (plot.getBlockState(from) != source.state()
+                        || !Objects.equals(Plots.capture(plot, from, source.offset()).entity(), source.entity())) return false;
+            }
+            return true;
+        } : null;
+        if (placements.isEmpty()) return result(Status.INVALID_CRAFT);
+        DephysicalizeResult failure;
         docking = true;
         try {
-            placed = !placements.isEmpty() && replace(level, placements, player, craft);
+            failure = replace(level, placements, player, craft, verify);
         } finally {
             docking = false;
         }
-        if (!placed) {
-            AssemblerItem.message(player, "failed");
-            return false;
-        }
+        if (failure != null) return failure;
         craft.discard();
         notifyNeighbors(level, placements);
-        AssemblerItem.message(player, "recovered");
-        return true;
+        return result(Status.RESTORED);
+    }
+
+    private static DephysicalizeResult result(Status status) {
+        return new DephysicalizeResult(status, null);
+    }
+
+    private static Status parked(CraftEntity craft) {
+        if (craft.isRemoved() || craft.hull() == null) return Status.INVALID_CRAFT;
+        if (craft.isVehicle()) return Status.OCCUPIED;
+        // An anchored craft has no in-flight native pose and cannot receive queued forces.
+        if (!craft.anchored() || craft.staffHolder() >= 0) return Status.NOT_PARKED;
+        return null;
+    }
+
+    private static boolean quarterTurnAligned(org.joml.Quaternionf orientation, Rotation rotation) {
+        float angle = switch (rotation) {
+            case COUNTERCLOCKWISE_90 -> (float) (Math.PI / 2);
+            case CLOCKWISE_90 -> (float) (-Math.PI / 2);
+            case CLOCKWISE_180 -> (float) Math.PI;
+            default -> 0;
+        };
+        return Math.abs(new org.joml.Quaternionf().rotateY(angle).dot(orientation)) >= MIN_QUARTER_TURN_DOT;
     }
 
     static BlockPos dockingAnchor(CraftEntity craft) {
@@ -297,25 +397,28 @@ final class StructureTransfer {
     }
 
     private static boolean accessible(ServerLevel level, ServerPlayer player, BlockPos pos) {
-        if (!WorldPhysics.chunkLoaded(level, pos) || level.isOutsideBuildHeight(pos)) {
-            AssemblerItem.at(player, "unloaded", pos);
-            return false;
-        }
-        if (!player.getAbilities().mayBuild || !level.getWorldBorder().isWithinBounds(pos)
-                || !level.mayInteract(player, pos) || !player.mayUseItemAt(pos, Direction.UP, player.getMainHandItem())) {
-            AssemblerItem.at(player, "permission", pos);
-            return false;
-        }
-        return true;
+        Status denied = availability(level, player, pos);
+        if (denied != null) AssemblerItem.at(player, denied == Status.UNLOADED ? "unloaded" : "permission", pos);
+        return denied == null;
     }
 
-    private static void load(ServerLevel level, BlockPos pos, CompoundTag tag) {
-        BlockEntity entity = level.getBlockEntity(pos);
-        if (entity != null) {
-            entity.loadWithComponents(net.minecraft.world.level.storage.TagValueInput.create(
-                    net.minecraft.util.ProblemReporter.DISCARDING, level.registryAccess(), tag));
-            entity.setChanged();
+    private static Status availability(ServerLevel level, ServerPlayer player, BlockPos pos) {
+        if (!WorldPhysics.chunkLoaded(level, pos) || level.isOutsideBuildHeight(pos)) return Status.UNLOADED;
+        if (!player.getAbilities().mayBuild || !level.getWorldBorder().isWithinBounds(pos)
+                || !level.mayInteract(player, pos) || !player.mayUseItemAt(pos, Direction.UP, player.getMainHandItem())) {
+            return Status.PERMISSION_DENIED;
         }
+        return null;
+    }
+
+    private static boolean load(ServerLevel level, BlockPos pos, CompoundTag tag) {
+        BlockEntity entity = level.getBlockEntity(pos);
+        if (entity == null || !Objects.equals(BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(entity.getType()).toString(),
+                tag.getStringOr("id", ""))) return false;
+        entity.loadWithComponents(net.minecraft.world.level.storage.TagValueInput.create(
+                net.minecraft.util.ProblemReporter.DISCARDING, level.registryAccess(), tag));
+        entity.setChanged();
+        return true;
     }
 
     private static boolean obstructed(ServerLevel level, CraftEntity craft, BlockPos pos, BlockState placed) {
@@ -325,23 +428,27 @@ final class StructureTransfer {
                 entity -> !entity.isSpectator() && (entity instanceof LivingEntity || entity instanceof CraftEntity)).isEmpty());
     }
 
-    private static boolean replace(ServerLevel level, List<Change> plan, ServerPlayer placing, CraftEntity craft) {
-        if (level.captureBlockSnapshots) return false;
+    /** Null on success; on interruption restores every block we still own, including its block entity. */
+    private static DephysicalizeResult replace(ServerLevel level, List<Change> plan, ServerPlayer placing,
+            CraftEntity craft, BooleanSupplier verifySource) {
+        if (level.captureBlockSnapshots) return result(Status.BUSY);
         int written = 0;
         boolean committed = false;
         Change inFlight = null;
         List<BlockSnapshot> checkpoints = placing == null ? List.of() : new ArrayList<>(plan.size());
         try {
             for (Change change : plan) {
-                if (level.getBlockState(change.pos) != change.before) return false;
+                if (level.getBlockState(change.pos) != change.before) return new DephysicalizeResult(Status.OBSTRUCTED, change.pos);
                 if (placing != null) checkpoints.add(BlockSnapshot.create(level.dimension(), level, change.pos));
                 inFlight = change;
                 // A block entity is removed before its block so that a chest does not drop what it holds.
                 if (change.beforeEntity != null) level.removeBlockEntity(change.pos);
-                if (!level.setBlock(change.pos, change.after, QUIET)) return false;
+                if (!level.setBlock(change.pos, change.after, QUIET)) return new DephysicalizeResult(Status.FAILED, change.pos);
                 inFlight = null;
-                if (change.afterEntity != null) load(level, change.pos, change.afterEntity);
                 written++;
+                if (change.afterEntity != null && !load(level, change.pos, change.afterEntity)) {
+                    return new DephysicalizeResult(Status.FAILED, change.pos);
+                }
             }
             if (placing != null) {
                 List<Integer> fences = new ArrayList<>();
@@ -351,25 +458,37 @@ final class StructureTransfer {
                     Change change = plan.get(i);
                     BlockState connected = Plots.connectedFenceState(level, change.pos, change.after);
                     if (obstructed(level, craft, change.pos, connected)) {
-                        AssemblerItem.at(placing, "obstructed", change.pos);
-                        return false;
+                        return new DephysicalizeResult(Status.OBSTRUCTED, change.pos);
                     }
                     if (connected != change.after) {
-                        if (!level.setBlock(change.pos, connected, QUIET)) return false;
+                        if (!level.setBlock(change.pos, connected, QUIET)) return new DephysicalizeResult(Status.FAILED, change.pos);
                         plan.set(i, new Change(change.pos, change.before, connected, change.beforeEntity, change.afterEntity));
                     }
                 }
                 for (BlockSnapshot snapshot : checkpoints) {
                     BlockState against = level.getBlockState(snapshot.getPos().below());
-                    if (NeoForge.EVENT_BUS.post(new BlockEvent.EntityPlaceEvent(snapshot, against, placing)).isCanceled()) return false;
+                    if (NeoForge.EVENT_BUS.post(new BlockEvent.EntityPlaceEvent(snapshot, against, placing)).isCanceled()) {
+                        return new DephysicalizeResult(Status.VETOED, snapshot.getPos());
+                    }
                 }
             }
-            for (Change change : plan) if (level.getBlockState(change.pos) != change.after) return false;
+            for (Change change : plan) {
+                if (level.getBlockState(change.pos) != change.after) return new DephysicalizeResult(Status.OBSTRUCTED, change.pos);
+            }
+            if (verifySource != null) for (Change change : plan) {
+                if (!change.after.canSurvive(level, change.pos)) {
+                    return new DephysicalizeResult(Status.UNSUPPORTED_BLOCK, change.pos);
+                }
+                if (change.afterEntity != null && !sameSavedEntity(level, change)) {
+                    return new DephysicalizeResult(Status.FAILED, change.pos);
+                }
+            }
+            if (verifySource != null && !verifySource.getAsBoolean()) return result(Status.FAILED);
             committed = true;
-            return true;
+            return null;
         } catch (RuntimeException failure) {
             Aerolith.LOG.warn("Aerolith rolled back an interrupted structure transfer", failure);
-            return false;
+            return result(Status.FAILED);
         } finally {
             if (!committed) {
                 if (inFlight != null && inFlight.beforeEntity != null && level.getBlockState(inFlight.pos) == inFlight.before) {
@@ -389,6 +508,18 @@ final class StructureTransfer {
                 }
             }
         }
+    }
+
+    private static boolean sameSavedEntity(ServerLevel level, Change change) {
+        BlockEntity restored = level.getBlockEntity(change.pos);
+        if (restored == null) return false;
+        CompoundTag actual = restored.saveWithFullMetadata(level.registryAccess());
+        // The entity's location belongs to the new world cell; all other fields and components must round trip.
+        CompoundTag expected = change.afterEntity.copy();
+        expected.putInt("x", change.pos.getX());
+        expected.putInt("y", change.pos.getY());
+        expected.putInt("z", change.pos.getZ());
+        return expected.equals(actual);
     }
 
     private static void notifyNeighbors(ServerLevel level, List<Change> plan) {

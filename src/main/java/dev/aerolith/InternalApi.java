@@ -9,11 +9,14 @@ import javax.annotation.Nullable;
 import dev.aerolith.api.BlockPhysicsProperties;
 import dev.aerolith.api.CraftHandle;
 import dev.aerolith.api.CraftHit;
+import dev.aerolith.api.DephysicalizeResult;
+import dev.aerolith.api.Docking;
 import dev.aerolith.api.ExhaustJet;
 import dev.aerolith.api.ExhaustSample;
 import dev.aerolith.api.GasSample;
 import dev.aerolith.api.GasStats;
 import dev.aerolith.api.FlightEnvironment;
+import dev.aerolith.api.FlightTelemetry;
 import dev.aerolith.api.WindSample;
 import dev.aerolith.api.SurfacePreset;
 import net.minecraft.core.BlockPos;
@@ -95,10 +98,48 @@ public final class InternalApi {
         return craft == null ? null : handle(craft);
     }
 
+    @Nullable
+    public static CraftHandle stage(CraftHandle craft, java.util.Set<BlockPos> offsets, @Nullable ServerPlayer actor) {
+        CraftEntity child = CraftStaging.split(craft.entity(), offsets, actor);
+        return child == null ? null : handle(child);
+    }
+
     public static boolean disassemble(ServerLevel level, CraftHandle craft, @Nullable ServerPlayer actor) {
         if (!(craft.entity().level() == level)) return false;
         ServerPlayer resolved = actor != null ? actor : FakePlayerFactory.getMinecraft(level);
         return StructureTransfer.dock(level, resolved, craft.entity());
+    }
+
+    public static DephysicalizeResult tryDephysicalize(ServerLevel level, CraftHandle craft,
+            @Nullable ServerPlayer actor) {
+        if (!level.getServer().isSameThread()) {
+            throw new IllegalStateException("Dephysicalize a craft on its server thread");
+        }
+        ServerPlayer resolved = actor != null ? actor : FakePlayerFactory.getMinecraft(level);
+        return StructureTransfer.dephysicalize(level, resolved, craft.entity());
+    }
+
+    @Nullable
+    public static Docking.Sample sampleDocking(ServerLevel level, CraftHandle first, Docking.Port firstPort,
+            CraftHandle second, Docking.Port secondPort) {
+        if (!level.getServer().isSameThread()) throw new IllegalStateException("Docking requires the level's server thread");
+        CraftEntity a = first.entity(), b = second.entity();
+        if (!CraftDocking.validPair(level, a, b) || !CraftDocking.portInReach(a, firstPort)
+                || !CraftDocking.portInReach(b, secondPort)) return null;
+        return CraftDocking.measure(CraftDocking.Pose.cached(a), firstPort, CraftDocking.Pose.cached(b), secondPort);
+    }
+
+    public static Docking.Result tryDockCrafts(ServerLevel level, CraftHandle first, Docking.Port firstPort,
+            CraftHandle second, Docking.Port secondPort, Docking.Limits limits) {
+        if (!level.getServer().isSameThread()) throw new IllegalStateException("Docking requires the level's server thread");
+        return WorldPhysics.of(level).tryDock(first.entity(), firstPort, second.entity(), secondPort, limits);
+    }
+
+    public static boolean isDocked(CraftHandle craft) {
+        CraftEntity entity = craft.entity();
+        if (!(entity.level() instanceof ServerLevel level)) return false;
+        if (!level.getServer().isSameThread()) throw new IllegalStateException("Docking requires the level's server thread");
+        return CraftDocking.isDocked(entity);
     }
 
     @Nullable
@@ -246,6 +287,9 @@ public final class InternalApi {
         @Override public Vec3 angularVelocity() { return entity.angularVelocity(); }
         @Override public double speed() { return entity.speed(); }
         @Override public double spin() { return entity.spin(); }
+        @Override @Nullable public FlightTelemetry flightTelemetry() {
+            return entity.level() instanceof ServerLevel server ? WorldPhysics.of(server).flightTelemetry(entity) : null;
+        }
         @Override public double mass() { return entity.mass(); }
         @Override public double blockMass() { Hull h = entity.hull(); return h != null ? h.mass : 0.0; }
         @Override public double additionalMass() { return entity.extraMass(); }

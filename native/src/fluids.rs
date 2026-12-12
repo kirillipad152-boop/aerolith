@@ -33,6 +33,9 @@ pub(super) struct WaterGrid {
     changed: Vec<Area>,
     /// The box around the water of each tile.
     areas: HashMap<i64, Area>,
+    /// Always contains every filled tile. Tightened once after a batch of tile removals.
+    bounds: Option<Area>,
+    bounds_may_shrink: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -49,10 +52,18 @@ impl Area {
                 let high = low + Vec3::repeat(1.0);
                 Self { low, high }
             })
-            .reduce(|a, b| Self {
-                low: a.low.inf(&b.low),
-                high: a.high.sup(&b.high),
-            })
+            .reduce(Self::union)
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            low: self.low.inf(&other.low),
+            high: self.high.sup(&other.high),
+        }
+    }
+
+    fn shares_boundary(&self, other: &Self) -> bool {
+        (0..3).any(|axis| self.low[axis] == other.low[axis] || self.high[axis] == other.high[axis])
     }
 
     fn reaches(&self, center: Vec3, reach: f64) -> bool {
@@ -99,10 +110,20 @@ impl WaterGrid {
                 },
             ));
         }
-        self.changed.extend(self.areas.remove(&key));
-        if let Some(area) = Area::around(replacement.iter().map(|(block, _)| block)) {
+        let previous_area = self.areas.remove(&key);
+        let replacement_area = Area::around(replacement.iter().map(|(block, _)| block));
+        self.changed.extend(previous_area);
+        if let Some(area) = replacement_area {
             self.changed.push(area);
             self.areas.insert(key, area);
+            self.bounds = Some(self.bounds.map_or(area, |bounds| bounds.union(area)));
+        }
+        // Shrinking a bound is not necessary to answer queries correctly. Batch recomputation
+        // after the tick, and skip it entirely for an unchanged tile outline.
+        if let (Some(old), Some(bounds)) = (previous_area, self.bounds) {
+            let replaced_in_place = replacement_area
+                .is_some_and(|new| new.low == old.low && new.high == old.high);
+            self.bounds_may_shrink |= !replaced_in_place && bounds.shares_boundary(&old);
         }
         if let Some(old) = self.tiles.remove(&key) {
             for block in old {
@@ -134,11 +155,15 @@ impl WaterGrid {
 
     /// Whether there may be water within `reach` of `center`.
     pub(super) fn near(&self, center: Vec3, reach: f64) -> bool {
-        self.areas.values().any(|area| area.reaches(center, reach))
+        self.bounds.is_some_and(|bounds| bounds.reaches(center, reach))
+            && self.areas.values().any(|area| area.reaches(center, reach))
     }
 
     pub(super) fn forget_changes(&mut self) {
         self.changed.clear();
+        if std::mem::take(&mut self.bounds_may_shrink) {
+            self.bounds = self.areas.values().copied().reduce(Area::union);
+        }
     }
 
     fn cell(&self, block: Block) -> Option<&WaterCell> {
@@ -946,6 +971,77 @@ mod tests {
                 .displace(Pos::new(shore + 0.4, 0.5, 0.4), half, &frame, &mut polygons)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn water_bounds_keep_exact_queries_across_tile_changes() {
+        let mut water = WaterGrid::default();
+        let verify = |water: &WaterGrid| {
+            for x in [-40., -31.5, 0., 0.5, 1., 6., 16., 45.] {
+                for y in [-12., -3.5, 0., 1., 8., 41.] {
+                    for z in [-10., 0., 4.5, 9.] {
+                        for reach in [0., 0.125, 1., 8., 64.] {
+                            let center = Vec3::new(x, y, z);
+                            assert_eq!(
+                                water.near(center, reach),
+                                water.areas.values().any(|area| area.reaches(center, reach)),
+                            );
+                        }
+                    }
+                }
+            }
+        };
+        let row = |x, y, z| [x, y, z, 1., 0., 0., 0.];
+        verify(&water);
+        water.replace(0, &row(-32., -4., 0.)).unwrap();
+        water.replace(1, &row(0., 0., 0.)).unwrap();
+        water.replace(2, &row(16., 40., 4.)).unwrap();
+        verify(&water);
+        water.replace(2, &row(16., 7., 4.)).unwrap(); // Replace an extreme without expanding the union.
+        water.replace(0, &[]).unwrap(); // Remove a different extreme in the same batch.
+        verify(&water);
+        water.forget_changes();
+        assert_eq!(water.bounds.unwrap().low, Vec3::zeros());
+        assert_eq!(water.bounds.unwrap().high, Vec3::new(17., 8., 5.));
+        verify(&water);
+        water.replace(1, &[]).unwrap();
+        water.replace(2, &[]).unwrap();
+        verify(&water); // A stale enclosure must not report non-existent water.
+        water.forget_changes();
+        assert!(water.bounds.is_none());
+        verify(&water);
+    }
+
+    #[test]
+    #[ignore = "query microbenchmark; not a server speed claim"]
+    fn bench_dry_water_queries() {
+        use std::{hint::black_box, time::Instant};
+
+        let mut water = WaterGrid::default();
+        for x in 0..16 {
+            for z in 0..16 {
+                water.replace(x * 16 + z, &[x as f64 * 16., -60., z as f64 * 16., 1., 0., 0., 0.]).unwrap();
+            }
+        }
+        let queries: Vec<_> = (0..2048)
+            .map(|n| Vec3::new((n % 128) as f64, -54. + (n % 4) as f64, (n / 16) as f64))
+            .collect();
+        let original = |center, reach| water.areas.values().any(|area| area.reaches(center, reach));
+        let optimized = |center, reach| water.near(center, reach);
+        for query in &queries {
+            assert_eq!(original(*query, 1.), optimized(*query, 1.));
+        }
+        let measure = |query: &dyn Fn(Vec3, f64) -> bool| {
+            let from = Instant::now();
+            let count = (0..300)
+                .map(|_| queries.iter().filter(|&&center| query(black_box(center), black_box(1.))).count())
+                .sum::<usize>();
+            assert_eq!(black_box(count), 0);
+            from.elapsed().as_secs_f64() * 1000.
+        };
+        for _ in 0..3 {
+            eprintln!("WATER_DRY original_ms={:.3} optimized_ms={:.3}", measure(&original), measure(&optimized));
+        }
     }
 
     #[test]

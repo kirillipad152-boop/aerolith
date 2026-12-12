@@ -41,6 +41,8 @@ final class PhysicsCommands {
                                             BlockPosArgument.getLoadedBlockPos(context, "from"),
                                             BlockPosArgument.getLoadedBlockPos(context, "to")) != null ? 1 : 0;
                                 }))))
+                .then(Commands.literal("dephysicalize").requires(s -> Commands.LEVEL_GAMEMASTERS.check(s.permissions()))
+                        .then(Commands.argument("craft", EntityArgument.entity()).executes(PhysicsCommands::dephysicalize)))
                 .then(Commands.literal("spawn").requires(s -> net.minecraft.commands.Commands.LEVEL_GAMEMASTERS.check(s.permissions()))
                         .then(Commands.argument("count", IntegerArgumentType.integer(1, WorldPhysics.MAX_BODIES))
                         .then(side("x").then(side("y").then(side("z").executes(context -> spawn(context, Blocks.OAK_PLANKS.defaultBlockState()))
@@ -75,6 +77,24 @@ final class PhysicsCommands {
                         .then(Commands.argument("ticks", com.mojang.brigadier.arguments.IntegerArgumentType.integer(20, 6000)).executes(context -> bench(context, false))
                         .then(Commands.literal("water").executes(context -> bench(context, true)))))))
                 .then(windCommand()));
+    }
+
+    private static int dephysicalize(CommandContext<CommandSourceStack> context) throws com.mojang.brigadier.exceptions.CommandSyntaxException {
+        if (!(EntityArgument.getEntity(context, "craft") instanceof CraftEntity craft)) return unsuitable(context);
+        var source = context.getSource();
+        var actor = source.getEntity() instanceof net.minecraft.server.level.ServerPlayer player ? player : null;
+        var result = dev.aerolith.api.AerolithApi.tryDephysicalize(source.getLevel(), InternalApi.handle(craft), actor);
+        if (result.succeeded()) {
+            source.sendSuccess(() -> Component.translatable("message.aerolith.recovered"), false);
+            return 1;
+        }
+        var message = Component.translatable("message.aerolith.dephysicalize." + result.status().name().toLowerCase(Locale.ROOT));
+        if (result.position() != null) {
+            var pos = result.position();
+            message.append(Component.literal(" (" + pos.getX() + ", " + pos.getY() + ", " + pos.getZ() + ")"));
+        }
+        source.sendFailure(message);
+        return 0;
     }
 
     private static LiteralArgumentBuilder<CommandSourceStack> windCommand() {

@@ -211,6 +211,56 @@ pub extern "system" fn Java_dev_aerolith_NativePhysics_removeBody<'a>(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_aerolith_NativePhysics_dockingState<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    world: jlong,
+    first: jlong,
+    second: jlong,
+) -> JDoubleArray<'a> {
+    env.with_env(|env| {
+        let data = in_world(world, |w| w.docking_state(first, second))?;
+        let result = env.new_double_array(data.len())?;
+        result.set_region(env, 0, &data)?;
+        Ok(result)
+    })
+    .resolve::<JavaException>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_aerolith_NativePhysics_addDock<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    world: jlong,
+    first: jlong,
+    second: jlong,
+    x: jdouble,
+    y: jdouble,
+    z: jdouble,
+) -> jlong {
+    env.with_env(|_| {
+        let id = registry()?.allocate()?;
+        in_world(world, |w| w.add_dock(id, first, second, Vec3::new(x, y, z)))?;
+        Ok(id)
+    })
+    .resolve::<JavaException>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_aerolith_NativePhysics_removeDock<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    world: jlong,
+    dock: jlong,
+) {
+    env.with_env(|_| in_world(world, |w| {
+        w.remove_dock(dock);
+        Ok(())
+    }))
+    .resolve::<JavaException>();
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_aerolith_NativePhysics_setActive<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
