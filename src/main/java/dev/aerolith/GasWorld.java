@@ -20,6 +20,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -59,6 +60,11 @@ final class GasWorld {
      * every few ticks), and a nozzle that is skipped for a tick is still burning.
      */
     private static final int FIRING_TICKS = 8;
+    /** Residual fields are world-local and temporary, not persistent gas storage. */
+    private static final int COOLING_TICKS = 60, MAX_COOLING_GROUPS = 8;
+    private static final int RESULT_TTL = 2 * TICKS_PER_STEP;
+    private static final double[] NO_NUMBERS = {};
+    private static final GasSample STOPPED = new GasSample(GasSample.Status.COMPLETE, 0, 0, 0, 0, List.of());
     private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger("Aerolith");
     private static final int MAX_WALLS = 256;
     private static final Map<ServerLevel, GasWorld> LEVELS = new WeakHashMap<>();
@@ -77,6 +83,15 @@ final class GasWorld {
     private final Map<Object, Member> members = new HashMap<>();
     private List<Group> groups = new ArrayList<>();
     private boolean dirty;
+    private final Map<UUID, Long> rayPlayerPushes = new HashMap<>();
+
+    void noteRayPlayerPush(UUID player) {
+        if (!groups.isEmpty() || !members.isEmpty()) rayPlayerPushes.put(player, level.getGameTime());
+    }
+
+    private boolean rayAlreadyPushed(UUID player) {
+        return rayPlayerPushes.containsKey(player);
+    }
     private long nextRegroup;
     private long budgetTick = Long.MIN_VALUE;
     private double spentMillis;
@@ -102,6 +117,8 @@ final class GasWorld {
         long tick = Long.MIN_VALUE;
         Group group;
         GasSample last;
+        long lastStep = Long.MIN_VALUE;
+        long generation;
         /** Kilograms of gas held back by a covered mouth: the pressure a sealed chamber that size would have. */
         double trapped;
 
@@ -117,23 +134,25 @@ final class GasWorld {
         long nextProbe = Long.MIN_VALUE;
         boolean started;
         long steppedTick = Long.MIN_VALUE;
-        long tick = Long.MIN_VALUE;
+        long completedTick = Long.MIN_VALUE;
+        long coolingSince = Long.MIN_VALUE;
+        Vec3 center = Vec3.ZERO;
         final List<Member> members = new ArrayList<>();
         /** The step running on a worker, or null. While it is not done, only the worker may touch the domain. */
         volatile Future<Result> running;
-        /** The last step's picture for the overlay; written by the worker only while someone is watching. */
-        volatile Snapshot snapshot;
-        boolean incomplete;
+        /** Last completed step's picture, installed on the server thread. */
+        Snapshot snapshot;
+        boolean incomplete, terrainIncomplete, coolingComplete;
     }
 
     /** What a nozzle puts into a step, copied on the server thread. */
     private record Job(Member member, double sx, double sy, double sz, double ax, double ay, double az, double radius,
-            double massFlow, double speed, double excess, boolean covered, int mouth, double trapped) {}
+            double massFlow, double speed, double excess, boolean covered, int mouth, double trapped, long generation) {}
 
     /** What a step gives back, in the order of its jobs. */
     private record Result(List<Job> jobs, double[] outlet, double[] trapped, double peak, int active, double millis,
             double steamKgPerSecond, double latentWatts, double waterKgPerSecond,
-            List<List<GasSample.WallLoad>> walls) {}
+            List<List<GasSample.WallLoad>> walls, long tick, Snapshot snapshot) {}
 
     private GasWorld(ServerLevel level) { this.level = level; }
 
@@ -159,7 +178,10 @@ final class GasWorld {
 
     void forget(Object key) {
         Member m = members.remove(key);
-        if (m != null && m.group != null) m.group.members.remove(m);
+        if (m == null) return;
+        if (m.group != null) m.group.members.remove(m);
+        m.group = null;
+        dirty = true;
     }
 
     /**
@@ -187,6 +209,10 @@ final class GasWorld {
     /** Notes the nozzle's jet for this tick and returns the latest finished result for it. Server thread only. */
     GasSample simulate(CraftEntity source, Object key, ExhaustJet jet) {
         if (!level.getServer().isSameThread()) throw new IllegalStateException("Simulate gas on the server thread");
+        if (jet.massFlowKgPerSecond() == 0) {
+            forget(key);
+            return STOPPED;
+        }
         if (source != null && (source.isRemoved() || source.level() != level || source.hull() == null)) {
             throw new IllegalArgumentException("Gas needs a live source in this level");
         }
@@ -195,18 +221,24 @@ final class GasWorld {
         if (Math.abs(start.x) > 30_000_000 || Math.abs(start.y) > 30_000_000 || Math.abs(start.z) > 30_000_000) {
             throw new IllegalArgumentException("Gas outlet is outside world coordinates");
         }
+        long tick = level.getGameTime();
         Member m = members.get(key);
         if (m == null) {
             m = new Member(key);
             members.put(key, m);
+        } else if (!m.active(tick)) {
+            m.last = null;
+            m.trapped = 0;
+            m.generation++;
+            dirty = true;
         }
         if (m.group == null) dirty = true;
         m.source = source;
         m.jet = jet;
         m.start = start;
         m.axis = axis;
-        m.tick = level.getGameTime();
-        return m.last != null ? m.last : pending();
+        m.tick = tick;
+        return m.last != null && tick - m.lastStep <= RESULT_TTL ? m.last : pending();
     }
 
     /** What a caller sees before the first step has finished: nothing is known yet, so nothing is claimed. */
@@ -218,11 +250,19 @@ final class GasWorld {
     void flush() {
         long tick = level.getGameTime();
         rollBudget(tick);
-        if (members.isEmpty() && groups.isEmpty()) return;
+        if (members.isEmpty() && groups.isEmpty()) {
+            rayPlayerPushes.clear();
+            if (!sprays.isEmpty()) sprays.values().removeIf(s -> tick - s.tick > MEMBER_TTL);
+            return;
+        }
         long began = System.nanoTime();
+        if (!rayPlayerPushes.isEmpty()) rayPlayerPushes.values().removeIf(t -> tick - t >= TICKS_PER_STEP);
         sprays.values().removeIf(s -> tick - s.tick > MEMBER_TTL);
         var gone = new ArrayList<Member>();
-        for (Member m : members.values()) if (tick - m.tick > MEMBER_TTL) gone.add(m);
+        for (Member m : members.values()) {
+            if (tick - m.tick > MEMBER_TTL || m.source != null
+                    && (m.source.isRemoved() || m.source.level() != level || m.source.hull() == null)) gone.add(m);
+        }
         for (Member m : gone) forget(m.key);
         var active = new ArrayList<Member>();
         for (Member m : members.values()) {
@@ -230,13 +270,38 @@ final class GasWorld {
             refresh(m);
             active.add(m);
         }
-        if (!gone.isEmpty()) dirty = true;
+        for (Group group : groups) {
+            boolean firing = false;
+            for (Member member : group.members) if (member.active(tick)) {
+                firing = true;
+                break;
+            }
+            if (firing) group.coolingSince = Long.MIN_VALUE;
+            else if (group.coolingSince == Long.MIN_VALUE) {
+                group.coolingSince = tick;
+                group.snapshot = null; // No more firing markers or stale heat overlay.
+                group.coolingComplete = false;
+            }
+        }
         if (dirty || tick >= nextRegroup) {
             regroup(active);
             dirty = false;
             nextRegroup = tick + REGROUP_EVERY;
         }
-        for (Group g : groups) stepGroup(g, tick);
+        // Residual gas must not use the budget ahead of a firing domain.
+        for (Group g : groups) if (g.coolingSince == Long.MIN_VALUE) stepGroup(g, tick, false);
+        int cooling = 0;
+        for (var it = groups.iterator(); it.hasNext();) {
+            Group g = it.next();
+            if (g.coolingSince == Long.MIN_VALUE) continue;
+            if (g.domain != null && g.started && !g.coolingComplete && tick - g.coolingSince < COOLING_TICKS
+                    && cooling++ < MAX_COOLING_GROUPS) {
+                stepGroup(g, tick, true);
+            } else if (g.running == null || g.running.isDone()) {
+                release(g);
+                it.remove();
+            }
+        }
         mainMillis += (System.nanoTime() - began) / 1e6;
     }
 
@@ -266,13 +331,39 @@ final class GasWorld {
         }
         var next = new ArrayList<Group>();
         var claimed = new java.util.IdentityHashMap<Group, Boolean>();
+        var recent = new ArrayList<Group>(MAX_COOLING_GROUPS);
+        for (Group old : groups) if (old.coolingSince != Long.MIN_VALUE && old.domain != null && old.started) {
+            recent.add(old);
+            if (recent.size() == MAX_COOLING_GROUPS) break;
+        }
         for (var cluster : clusters) {
             var votes = new java.util.IdentityHashMap<Group, Integer>();
             for (Member m : cluster) if (m.group != null && !claimed.containsKey(m.group)) votes.merge(m.group, 1, Integer::sum);
             Group keep = null;
             int best = 0;
             for (var e : votes.entrySet()) if (e.getValue() > best) { best = e.getValue(); keep = e.getKey(); }
+            if (keep == null) {
+                // A restart can pick up the gas it just left in the world. Check
+                // only the bounded tail of groups without a firing source.
+                var start = cluster.getFirst().start;
+                for (Group old : recent) {
+                    if (claimed.containsKey(old)
+                            || old.center.distanceToSqr(start) > GasLayout.JOIN * GasLayout.JOIN) continue;
+                    boolean fits = true;
+                    for (Member m : cluster) {
+                        if (!old.domain.contains((int) Math.floor(m.start.x), (int) Math.floor(m.start.y), (int) Math.floor(m.start.z))) {
+                            fits = false;
+                            break;
+                        }
+                    }
+                    if (fits) {
+                        keep = old;
+                        break;
+                    }
+                }
+            }
             if (keep == null) keep = new Group();
+            keep.coolingSince = Long.MIN_VALUE;
             claimed.put(keep, true);
             keep.members.clear();
             for (Member m : cluster) {
@@ -287,25 +378,49 @@ final class GasWorld {
             if (m.group != null && claimed.containsKey(m.group)) { if (!m.group.members.contains(m)) m.group.members.add(m); }
             else m.group = null;
         }
+        for (Group old : groups) {
+            if (claimed.containsKey(old)) continue;
+            if (old.coolingSince != Long.MIN_VALUE && old.started && old.domain != null) next.add(old);
+            else if (old.running == null || old.running.isDone()) release(old);
+            // If regrouping merged away an in-flight group, its worker still
+            // owns the domain. The JNI cleaner will release it after completion.
+        }
         groups = next;
     }
 
-    private void stepGroup(Group group, long tick) {
+    private static void release(Group group) {
+        if (group.domain != null) group.domain.grid.close();
+        group.domain = null;
+        group.snapshot = null;
+        for (Member member : group.members) if (member.group == group) member.group = null;
+        group.members.clear();
+    }
+
+    private void stepGroup(Group group, long tick, boolean cooling) {
         // Collect a finished step.
         Future<Result> running = group.running;
         if (running != null) {
             if (!running.isDone()) return;
             group.running = null;
             try {
-                apply(group, running.get());
+                Result result = running.get();
+                apply(group, result);
+                // Never reapply a cached step, the last pre-stop frame, or a stale result after a worker stall.
+                if (budgetMillis > 0 && !group.incomplete && tick - result.tick <= TICKS_PER_STEP + 1
+                        && (!cooling || result.jobs.isEmpty())) {
+                    GasPlayerFlow.apply(level, group.domain, TICKS_PER_STEP * TICK_SECONDS, this::rayAlreadyPushed);
+                }
             } catch (Exception e) {
                 LOGGER.warn("Gas step failed", e);
             }
         }
+        if (cooling) {
+            if (!group.coolingComplete) stepCooling(group, tick);
+            return;
+        }
         var active = new ArrayList<Member>();
         for (Member m : group.members) if (m.active(tick)) active.add(m);
         if (active.isEmpty()) return;
-        group.tick = tick;
         // Not stepped again within TICKS_PER_STEP ticks of the last one.
         if (group.started && tick - group.steppedTick < TICKS_PER_STEP) return;
 
@@ -327,6 +442,7 @@ final class GasWorld {
         }
         int n = active.size();
         cx /= n; cy /= n; cz /= n;
+        group.center = new Vec3(cx, cy, cz);
         Vec3 axis = new Vec3(ax, ay, az);
         axis = axis.lengthSqr() < 1e-6 ? active.getFirst().axis : axis.normalize();
 
@@ -346,6 +462,7 @@ final class GasWorld {
                     || (long) existing.cells() > (long) bounds.cells() * 2L;
             if (reshape) {
                 group.pad = plan.pad();
+                if (existing != null) existing.grid.close();
                 group.domain = new GasDomain(bounds.sizeX(), bounds.sizeY(), bounds.sizeZ());
                 moved = group.domain.place(bounds.minX(), bounds.minY(), bounds.minZ());
                 group.domain.setWorldBoxes(plan.boxes());
@@ -373,28 +490,15 @@ final class GasWorld {
         boolean first = !group.started;
         boolean retune = !first && Math.abs(density - domain.grid.ambientDensity()) > 0.02f * Math.max(density, 0.05f);
 
-        if (moved || boxesChanged || domain.terrainDue(TERRAIN_EVERY)) {
-            group.incomplete = sampleTerrain(domain);
-            domain.terrainSampled();
-        }
-        var owners = new ArrayList<CraftEntity>();
-        sampleCrafts(domain, owners);
+        var owners = sampleWalls(group, moved || boxesChanged);
         double seconds = group.steppedTick == Long.MIN_VALUE ? TICKS_PER_STEP * TICK_SECONDS
                 : Math.clamp((tick - group.steppedTick) * TICK_SECONDS, TICK_SECONDS, TICKS_PER_STEP * 2 * TICK_SECONDS);
 
         var jobs = new ArrayList<Job>(n);
-        for (Member m : active) jobs.add(job(domain, m));
-        var waters = new ArrayList<Spray>();
-        for (Spray sp : sprays.values()) {
-            if (tick - sp.tick > TICKS_PER_STEP) continue;
-            double cx2 = Math.clamp(sp.position.x, domain.originX(), domain.originX() + domain.nx);
-            double cy2 = Math.clamp(sp.position.y, domain.originY(), domain.originY() + domain.ny);
-            double cz2 = Math.clamp(sp.position.z, domain.originZ(), domain.originZ() + domain.nz);
-            if (sp.position.distanceToSqr(cx2, cy2, cz2) <= sp.range * sp.range) waters.add(sp);
-        }
+        for (Member m : active) jobs.add(job(domain, m, owners));
+        var waters = activeSprays(domain, tick);
         final double dt = seconds;
         final boolean snapshotWanted = GasTelemetry.wanted;
-        final GasSample.Status status = group.incomplete ? GasSample.Status.TERRAIN_INCOMPLETE : GasSample.Status.COMPLETE;
 
         // Everything the worker needs is in the domain or in these values; nothing here is the world.
         queuedMillis += expected;
@@ -421,11 +525,7 @@ final class GasWorld {
                     domain.inject(j.sx, j.sy, j.sz, j.ax, j.ay, j.az, j.radius, j.massFlow, j.speed, j.excess, dt);
                 }
             }
-            double waterFlow = 0;
-            for (Spray sp : waters) {
-                if (domain.sprayWater(sp.position.x, sp.position.y, sp.position.z, sp.axis.x, sp.axis.y, sp.axis.z,
-                        sp.kgPerSecond, sp.halfAngle, sp.range) > 0) waterFlow += sp.kgPerSecond;
-            }
+            double waterFlow = applySprays(domain, waters);
             domain.step((float) dt);
             double steam = domain.grid.steamKgPerSecond(), latent = domain.grid.latentWatts();
             var walls = collectWalls(domain, owners, jobs);
@@ -438,33 +538,109 @@ final class GasWorld {
                 outlet[i] = Math.max(domain.gaugeAt(j.sx, j.sy, j.sz), trapped[i] * c * c);
                 peak = Math.max(peak, trapped[i] * c * c);
             }
-            if (snapshotWanted) group.snapshot = snapshot(domain, jobs, trapped, c);
-            return new Result(jobs, outlet, trapped, peak, domain.grid.cellsLastStep(), millis, steam, latent, waterFlow, walls);
+            Snapshot picture = snapshotWanted ? snapshot(domain, jobs, trapped, c) : null;
+            return new Result(jobs, outlet, trapped, peak, domain.grid.cellsLastStep(), millis, steam, latent, waterFlow, walls,
+                    tick, picture);
         });
         group.steppedTick = tick;
         group.started = true;
     }
 
+    private List<CraftEntity> sampleWalls(Group group, boolean changed) {
+        GasDomain domain = group.domain;
+        if (changed || domain.terrainDue(TERRAIN_EVERY)) {
+            group.terrainIncomplete = sampleTerrain(domain);
+            domain.terrainSampled();
+        }
+        var owners = new ArrayList<CraftEntity>();
+        group.incomplete = sampleCrafts(domain, owners) || group.terrainIncomplete;
+        return owners;
+    }
+
+    private List<Spray> activeSprays(GasDomain domain, long tick) {
+        if (sprays.isEmpty()) return List.of();
+        var waters = new ArrayList<Spray>();
+        for (Spray sp : sprays.values()) {
+            if (tick - sp.tick > TICKS_PER_STEP) continue;
+            double cx2 = Math.clamp(sp.position.x, domain.originX(), domain.originX() + domain.nx);
+            double cy2 = Math.clamp(sp.position.y, domain.originY(), domain.originY() + domain.ny);
+            double cz2 = Math.clamp(sp.position.z, domain.originZ(), domain.originZ() + domain.nz);
+            if (sp.position.distanceToSqr(cx2, cy2, cz2) <= sp.range * sp.range) waters.add(sp);
+        }
+        return waters;
+    }
+
+    private static double applySprays(GasDomain domain, List<Spray> waters) {
+        double waterFlow = 0;
+        for (Spray sp : waters) {
+            if (domain.sprayWater(sp.position.x, sp.position.y, sp.position.z, sp.axis.x, sp.axis.y, sp.axis.z,
+                    sp.kgPerSecond, sp.halfAngle, sp.range) > 0) waterFlow += sp.kgPerSecond;
+        }
+        return waterFlow;
+    }
+
+    /** Step the old world-space field without reopening mouths or injecting from stopped nozzles. */
+    private void stepCooling(Group group, long tick) {
+        if (tick - group.steppedTick < TICKS_PER_STEP) return;
+        GasDomain domain = group.domain;
+        double expected = Math.max(0.3, domain.expectedMillis());
+        if (queuedMillis + expected > budgetMillis * Math.max(1, TICKS_PER_STEP)) return;
+        sampleWalls(group, false);
+        var waters = activeSprays(domain, tick);
+        double dt = Math.clamp((tick - group.steppedTick) * TICK_SECONDS, TICK_SECONDS, TICKS_PER_STEP * 2 * TICK_SECONDS);
+        boolean snapshotWanted = GasTelemetry.wanted;
+        queuedMillis += expected;
+        group.running = POOL.submit(() -> {
+            long began = System.nanoTime();
+            long cpuBegan = GasDomain.cpuNanos();
+            domain.commitSolids();
+            double waterFlow = applySprays(domain, waters);
+            domain.step((float) dt);
+            double millis = (GasDomain.cpuNanos() - cpuBegan) / 1e6;
+            Perf.end("gas.cooling", began);
+            Snapshot picture = snapshotWanted ? snapshot(domain, List.of(), NO_NUMBERS, domain.grid.soundSpeed()) : null;
+            return new Result(List.of(), NO_NUMBERS, NO_NUMBERS, domain.grid.peakGaugePressureLastStep(),
+                    domain.grid.cellsLastStep(), millis, domain.grid.steamKgPerSecond(), domain.grid.latentWatts(), waterFlow,
+                    List.of(), tick, picture);
+        });
+        group.steppedTick = tick;
+    }
+
     /** Copies one nozzle's jet and decides whether its mouth is covered. Server thread, after the masks are filled. */
-    private Job job(GasDomain domain, Member m) {
+    private Job job(GasDomain domain, Member m, List<CraftEntity> owners) {
         Vec3 start = m.start, axis = m.axis;
         int mouth = domain.contains((int) Math.floor(start.x), (int) Math.floor(start.y), (int) Math.floor(start.z))
                 ? domain.cell((int) Math.floor(start.x) - domain.originX(), (int) Math.floor(start.y) - domain.originY(),
                         (int) Math.floor(start.z) - domain.originZ()) : -1;
-        // The mouth is covered when the cell just beyond the outlet holds something solid, terrain or a block of a craft.
-        // (A ray from the outlet would not do: the outlet is meant to sit just outside the nozzle's own shape, so a block
-        // that plugs it can put the starting point a hair inside that block, and a ray starting inside finds nothing.)
-        boolean covered = false;
+        // A terrain block may occupy the outlet cell itself. Only a source's rasterized hull can be
+        // locally opened for a mouth that is actually outside its collision shape.
         int beyondX = (int) Math.floor(start.x + axis.x * 0.6), beyondY = (int) Math.floor(start.y + axis.y * 0.6),
                 beyondZ = (int) Math.floor(start.z + axis.z * 0.6);
-        if (domain.contains(beyondX, beyondY, beyondZ)) {
+        boolean covered = mouth >= 0 && domain.terrain[mouth] != 0;
+        if (!covered && domain.contains(beyondX, beyondY, beyondZ)) {
             int beyond = domain.cell(beyondX - domain.originX(), beyondY - domain.originY(), beyondZ - domain.originZ());
             covered = beyond != mouth && (domain.terrain[beyond] | domain.craft[beyond]) != 0;
         }
+        // A rotating plug can miss the raster entirely. Check the source's actual collision boxes;
+        // for a separate craft in the outlet cell, check the craft owning that voxel as well.
+        if (!covered && m.source != null) covered = blockedByHull(m.source, start, axis);
+        if (!covered && mouth >= 0 && domain.craft[mouth] != 0 && domain.owner[mouth] > 0) {
+            CraftEntity occupant = owners.get(domain.owner[mouth] - 1);
+            if (occupant != m.source) covered = blockedByHull(occupant, start, axis);
+        }
+        if (covered) mouth = -1;
         ExhaustJet jet = m.jet;
         double excess = Math.max(0, jet.temperatureKelvin() - ExhaustSample.REFERENCE_TEMPERATURE_KELVIN);
         return new Job(m, start.x, start.y, start.z, axis.x, axis.y, axis.z, jet.radiusMeters(), jet.massFlowKgPerSecond(),
-                jet.speedMetersPerSecond(), excess, covered, mouth, m.trapped);
+                jet.speedMetersPerSecond(), excess, covered, mouth, m.trapped, m.generation);
+    }
+
+    private static boolean blockedByHull(CraftEntity craft, Vec3 start, Vec3 axis) {
+        var hull = craft.hull();
+        if (hull == null) return false;
+        var pose = craft.collisionPose();
+        Vec3 begin = pose.localPoint(start);
+        return hull.solidAt(begin) || hull.pickSolid(begin, pose.localPoint(start.add(axis.scale(0.6)))) != null;
     }
 
     /** Hands a finished step's numbers to the nozzles that were in it. */
@@ -474,9 +650,17 @@ final class GasWorld {
         latentNow += r.latentWatts;
         waterNow += r.waterKgPerSecond;
         var status = group.incomplete ? GasSample.Status.TERRAIN_INCOMPLETE : GasSample.Status.COMPLETE;
+        long now = level.getGameTime();
+        group.completedTick = r.tick;
+        if (group.coolingSince == Long.MIN_VALUE || r.jobs.isEmpty()) group.snapshot = r.snapshot;
+        if (group.coolingSince != Long.MIN_VALUE && r.jobs.isEmpty() && r.active == 0) group.coolingComplete = true;
         for (int i = 0; i < r.jobs.size(); i++) {
-            Member m = r.jobs.get(i).member;
+            Job job = r.jobs.get(i);
+            Member m = job.member;
+            if (m.group != group || !m.active(now) || m.generation != job.generation) continue;
             m.trapped = r.trapped[i];
+            if (now - r.tick > RESULT_TTL) continue;
+            m.lastStep = r.tick;
             m.last = new GasSample(status, r.outlet[i], r.peak, r.active, r.millis, r.walls.get(i));
         }
     }
@@ -515,10 +699,10 @@ final class GasWorld {
         var near = new ArrayList<Group>();
         for (Group g : groups) {
             Snapshot s = g.snapshot;
-            if (s == null || s.outlets.length == 0 || now - g.tick > 20) continue;
-            if (from.distanceToSqr(s.outlets[0], s.outlets[1], s.outlets[2]) <= radius * radius) near.add(g);
+            if (s == null || now - g.completedTick > RESULT_TTL || s.outlets.length == 0 && s.cells.length == 0) continue;
+            if (from.distanceToSqr(g.center) <= radius * radius) near.add(g);
         }
-        near.sort(Comparator.comparingDouble(g -> from.distanceToSqr(g.snapshot.outlets[0], g.snapshot.outlets[1], g.snapshot.outlets[2])));
+        near.sort(Comparator.comparingDouble(g -> from.distanceToSqr(g.center)));
         var out = new ArrayList<GasTelemetry.View>();
         for (Group g : near) {
             if (out.size() >= GasTelemetry.MAX_DOMAINS) break;
@@ -724,7 +908,7 @@ final class GasWorld {
                 domain.block[cell] = offset.asLong();
             }
         }
-        return false;
+        return near.size() > 32;
     }
 
     private record Key(int owner, long block) {}

@@ -261,6 +261,7 @@ final class ExhaustFlow {
         if (!level.getServer().isSameThread()) throw new IllegalStateException("Apply exhaust on the server thread");
         if (!current(level, sample)) return 0;
         int affected = 0;
+        GasWorld gas = GasWorld.peek(level);
         for (var exposure : sample.players()) {
             ServerPlayer player = exposure.player();
             if (player.level() != level || !player.isAlive() || player.isSpectator()) continue;
@@ -275,6 +276,7 @@ final class ExhaustFlow {
                 if (kick > 0 && speed < 1.2) {
                     player.push(direction.scale(Math.min(kick, 1.2 - speed)));
                     player.syncVelocity = true;
+                    if (gas != null) gas.noteRayPlayerPush(player.getUUID());
                 }
             }
             double watts = exposure.depositedHeatingWatts();

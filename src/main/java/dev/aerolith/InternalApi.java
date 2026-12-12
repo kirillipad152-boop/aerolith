@@ -187,7 +187,8 @@ public final class InternalApi {
     }
 
     public static void forgetGas(ServerLevel level, Object key) {
-        GasWorld.of(level).forget(key);
+        var world = GasWorld.peek(level);
+        if (world != null) world.forget(key);
     }
 
     public static void setGasBudgetMillis(double milliseconds) {

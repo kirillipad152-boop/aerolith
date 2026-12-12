@@ -117,6 +117,10 @@ final class GameTests {
         add("exhaustpushesplayersbutnotthroughwalls", "aerolith_exhaust", 60, false, ExhaustGameTests::exhaustPushesExposedPlayers);
         add("exhaustaffectsplayersbetweenflowaxes", "aerolith_exhaust_volume", 60, false, ExhaustGameTests::exhaustActsBetweenLines);
         add("exhaustrespondstoatmospheredensity", "aerolith_exhaust_density", 60, false, ExhaustGameTests::exhaustRespondsToAtmosphere);
+        add("gasresolvedtrenchpushesshelteredcontrolunaffected", "aerolith_gas_pad", 160, false,
+                GasGameTests::resolvedTrenchPushesOnlyExposedPlayer);
+        add("gasoutletinsideblockstayssealed", "aerolith_gas_plug", 100, false, GasGameTests::solidTerrainAtMouthStaysSolid);
+        add("gasventsaftershutdownwithoutstaleheat", "aerolith_gas_cooling", 180, false, GasLifecycleGameTests::stopCoolsWithoutReplayingLoads);
         add("windsampling", "aerolith_exhaust_density", 60, false, WindGameTests::windSampling);
         add("flighttelemetryacceptedstateandstaleness", "aerolith_flight_telemetry", 120, false,
                 FlightTelemetryGameTests::acceptedStateAndStaleness);

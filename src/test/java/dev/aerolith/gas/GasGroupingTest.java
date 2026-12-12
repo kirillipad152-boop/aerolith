@@ -158,6 +158,29 @@ class GasGroupingTest {
     }
 
     @Test
+    void planTracksTheActualDeepVentNotTheShallowShaftShoulder() {
+        GasLayout.BlockProbe probe = (x, y, z) -> y <= 63 || y <= 73 && y >= 64
+                && !(Math.abs(x) <= 1 && Math.abs(z) <= 1)
+                && !(x >= 2 && y <= 66 && Math.abs(z) <= 1);
+        var plan = GasLayout.planVolume(List.of(new double[]{0.5, 76.5, 0.5}), 0, -1, 0, probe);
+        assertTrue(plan.pad());
+        assertTrue(plan.boxes().stream().anyMatch(b -> b.contains(25, 64, 0)));
+        assertTrue(plan.boxes().stream().noneMatch(b -> b.contains(-10, 64, 0)));
+        assertTrue(plan.bounds().cells() <= GasLayout.MAX_CELLS);
+    }
+
+    @Test
+    void isolatedPocketInNextSliceDoesNotExtendATunnel() {
+        GasLayout.BlockProbe probe = (x, y, z) -> y <= 63 || y <= 73 && y >= 64
+                && !(Math.abs(x) <= 1 && Math.abs(z) <= 1)
+                && !(x >= 2 && x <= 4 && y == 64 && z == 0)
+                && !(x >= 5 && y == 65 && z == 1);
+        var plan = GasLayout.planVolume(List.of(new double[]{0.5, 76.5, 0.5}), 0, -1, 0, probe);
+        assertTrue(plan.pad());
+        assertTrue(plan.boxes().stream().noneMatch(b -> b.contains(14, 65, 1)));
+    }
+
+    @Test
     void planVolumeInOpenAirFitsSingleElongatedBox() {
         var plan = GasLayout.planVolume(List.of(new double[]{100.5, 120.5, 200.5}), 0, -1, 0, (wx, wy, wz) -> false);
         assertTrue(!plan.pad(), "empty air stays open-air mode");

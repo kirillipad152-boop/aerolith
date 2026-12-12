@@ -239,22 +239,32 @@ public final class GasLayout {
         int axisA = dom == 0 ? 1 : 0;
         int axisB = dom == 2 ? 1 : 2;
 
-        // Probe ahead along axis (center + small offset ring) up to 24 m to detect ground/deflector/trench.
-        int hitDist = -1;
+        // Find the actual impact down the centre first: the shoulders of a shaft are usually much higher
+        // than its floor. Use an offset hit only when the centre spills into open air.
+        int hitDist = -1, edgeDist = -1;
         int hitX = (int) Math.floor(cx), hitY = (int) Math.floor(cy), hitZ = (int) Math.floor(cz);
-        int[][] offsets = {{0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1}};
-        for (int d = 1; d <= 20 && hitDist < 0; d++) {
-            double px = cx + ax * d, py = cy + ay * d, pz = cz + az * d;
+        int edgeX = hitX, edgeY = hitY, edgeZ = hitZ;
+        int[][] offsets = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        for (int d = 1; d <= 20; d++) {
+            int x = (int) Math.floor(cx + ax * d), y = (int) Math.floor(cy + ay * d),
+                    z = (int) Math.floor(cz + az * d);
+            if (probe.isSolid(x, y, z)) {
+                hitDist = d; hitX = x; hitY = y; hitZ = z;
+                break;
+            }
+            if (edgeDist >= 0) continue;
             for (int[] off : offsets) {
-                int wx = (int) Math.floor(px) + (axisA == 0 ? off[0] : axisB == 0 ? off[1] : 0);
-                int wy = (int) Math.floor(py) + (axisA == 1 ? off[0] : axisB == 1 ? off[1] : 0);
-                int wz = (int) Math.floor(pz) + (axisA == 2 ? off[0] : axisB == 2 ? off[1] : 0);
+                int wx = x + (axisA == 0 ? off[0] : axisB == 0 ? off[1] : 0);
+                int wy = y + (axisA == 1 ? off[0] : axisB == 1 ? off[1] : 0);
+                int wz = z + (axisA == 2 ? off[0] : axisB == 2 ? off[1] : 0);
                 if (probe.isSolid(wx, wy, wz)) {
-                    hitDist = d;
-                    hitX = wx; hitY = wy; hitZ = wz;
+                    edgeDist = d; edgeX = wx; edgeY = wy; edgeZ = wz;
                     break;
                 }
             }
+        }
+        if (hitDist < 0 && edgeDist >= 0) {
+            hitDist = edgeDist; hitX = edgeX; hitY = edgeY; hitZ = edgeZ;
         }
 
         if (hitDist < 0) {
@@ -302,19 +312,20 @@ public final class GasLayout {
         Box shaft = new Box(sMin[0], sMin[1], sMin[2], sMax[0], sMax[1], sMax[2]);
         boxes.add(shaft);
 
-        // Anchor point for lateral channel arms: 2 m before the hit along axis.
-        int ax0 = (int) Math.floor(cx + ax * Math.max(0, hitDist - 2));
-        int ay0 = (int) Math.floor(cy + ay * Math.max(0, hitDist - 2));
-        int az0 = (int) Math.floor(cz + az * Math.max(0, hitDist - 2));
+        // Start in the fluid immediately before impact, not up at a shaft shoulder.
+        int ax0 = (int) Math.floor(cx + ax * Math.max(0, hitDist - 1));
+        int ay0 = (int) Math.floor(cy + ay * Math.max(0, hitDist - 1));
+        int az0 = (int) Math.floor(cz + az * Math.max(0, hitDist - 1));
         int armLow = aVec[dom] >= 0 ? Math.min(hitCoord(hitX, hitY, hitZ, dom) + 3, sMax[dom]) - 11
                 : Math.max(hitCoord(hitX, hitY, hitZ, dom) - 2, sMin[dom]);
         int armHigh = aVec[dom] >= 0 ? Math.min(hitCoord(hitX, hitY, hitZ, dom) + 3, sMax[dom])
                 : armLow + 12;
 
-        int reachPosA = probeArm(probe, ax0, ay0, az0, axisA, +1, axisB, dom, BRANCH_PROBE);
-        int reachNegA = probeArm(probe, ax0, ay0, az0, axisA, -1, axisB, dom, BRANCH_PROBE);
-        int reachPosB = probeArm(probe, ax0, ay0, az0, axisB, +1, axisA, dom, BRANCH_PROBE);
-        int reachNegB = probeArm(probe, ax0, ay0, az0, axisB, -1, axisA, dom, BRANCH_PROBE);
+        int upstream = aVec[dom] >= 0 ? -1 : 1;
+        int reachPosA = probeArm(probe, ax0, ay0, az0, axisA, +1, axisB, upstream, BRANCH_PROBE);
+        int reachNegA = probeArm(probe, ax0, ay0, az0, axisA, -1, axisB, upstream, BRANCH_PROBE);
+        int reachPosB = probeArm(probe, ax0, ay0, az0, axisB, +1, axisA, upstream, BRANCH_PROBE);
+        int reachNegB = probeArm(probe, ax0, ay0, az0, axisB, -1, axisA, upstream, BRANCH_PROBE);
 
         // If all 4 lateral arms are fairly open (flat pad), combine into a wide horizontal pad slab;
         // otherwise keep asymmetric trench arm boxes so walls/solid ground aren't wasted.
@@ -366,29 +377,38 @@ public final class GasLayout {
         out.add(new Box(bMin[0], bMin[1], bMin[2], bMax[0], bMax[1], bMax[2]));
     }
 
-    private static int probeArm(BlockProbe probe, int ox, int oy, int oz, int armAxis, int sign, int crossAxis, int dom, int maxReach) {
-        int lastOpen = 0;
-        for (int d = 2; d <= maxReach; d++) {
-            boolean anyOpen = false;
-            for (int c = -2; c <= 2 && !anyOpen; c += 2) {
-                for (int h = 0; h <= 4; h += 2) {
-                    int[] p = {ox, oy, oz};
-                    p[armAxis] += sign * d;
-                    p[crossAxis] += c;
-                    if (armAxis != 1 && crossAxis != 1) p[1] += h;
-                    if (!probe.isSolid(p[0], p[1], p[2])) {
-                        anyOpen = true;
-                        break;
-                    }
-                }
+    /** Follow face-connected open cells in a small cross-section of a straight channel. */
+    private static int probeArm(BlockProbe probe, int ox, int oy, int oz, int armAxis, int sign, int crossAxis,
+                                int upstream, int maxReach) {
+        final int width = 5, all = (1 << 15) - 1;
+        final int left = (1 << 0) | (1 << 5) | (1 << 10);
+        final int right = left << 4;
+        int from = 1 << 2;  // centre at impact level
+        for (int d = 0; d <= maxReach; d++) {
+            int open = 0;
+            for (int row = 0; row < 3; row++) for (int column = 0; column < width; column++) {
+                int c = column - 2, h = row * upstream, along = d * sign;
+                int x = ox + (armAxis == 0 ? along : crossAxis == 0 ? c : h);
+                int y = oy + (armAxis == 1 ? along : crossAxis == 1 ? c : h);
+                int z = oz + (armAxis == 2 ? along : crossAxis == 2 ? c : h);
+                if (!probe.isSolid(x, y, z)) open |= 1 << (row * width + column);
             }
-            if (anyOpen) {
-                lastOpen = d;
-            } else {
-                break;
+            int reached = from & open;
+            if (reached == 0) return d;
+            if (open == all) {
+                from = all;
+                continue;
             }
+            // Flood laterally in this slice only after a face-connected entry from the preceding slice.
+            while (true) {
+                int spread = (reached | (reached & ~left) >>> 1 | (reached & ~right) << 1
+                        | reached >>> width | reached << width) & open;
+                if (spread == reached) break;
+                reached = spread;
+            }
+            from = reached;
         }
-        return lastOpen == 0 ? 4 : Math.min(maxReach, lastOpen + 2);
+        return maxReach;
     }
 
     private static int minOx_axis(int x, int y, int z, int a) { return a == 0 ? x : a == 1 ? y : z; }

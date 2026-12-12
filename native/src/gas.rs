@@ -3404,9 +3404,15 @@ impl GasGrid {
             }
             let c = c as usize;
             let sigma = if self.open_sponge[c] >= 2 { sigma_outer } else { sigma_inner };
-            let r = self.density_floor.max(base + (self.rho[c] - base) * (1.0 - sigma));
+            let keep = 1.0 - sigma;
+            let r = self.density_floor.max(base + (self.rho[c] - base) * keep);
             self.rho[c] = r;
             self.p[c] = c2 * r;
+            // An open exit mixes with surrounding air, not just ambient pressure.
+            // These cells are reachable from the exterior; sealed pockets never
+            // receive this extra cooling or loss of smoke.
+            self.heat[c] *= keep;
+            self.fume[c] *= keep;
         }
     }
 
@@ -3888,6 +3894,28 @@ fn shift_field(a: &mut [f32], nx: usize, ny: usize, dx: i32, dy: i32, dz: i32, f
     if dx != 0 {
         for row in a.chunks_exact_mut(nx) { slide(row, dx, 1); }
     }
+}
+
+#[test]
+fn an_open_exit_vents_heat_and_smoke_without_cooling_a_sealed_pocket() {
+    let mut grid = GasGrid::new(9, 7, 5, 1.0).unwrap();
+    // Seal the center in all face directions, with an open exit next to it.
+    for (x, y, z) in [(2, 3, 2), (4, 3, 2), (3, 2, 2), (3, 4, 2), (3, 3, 1), (3, 3, 3)] {
+        grid.set_solid(x, y, z, true);
+    }
+    let open = grid.index(0, 3, 2);
+    let sealed = grid.index(3, 3, 2);
+    for c in [open, sealed] {
+        grid.heat[c] = 330.0;
+        grid.fume[c] = 15.0;
+    }
+    grid.rebuild_walls();
+    grid.find_active_bricks();
+    let c2 = grid.sound_speed * grid.sound_speed;
+    grid.apply_open_sponge(0.1, c2);
+    assert!(grid.heat[open] < 330.0 && grid.fume[open] < 15.0);
+    assert_eq!(grid.heat[sealed], 330.0);
+    assert_eq!(grid.fume[sealed], 15.0);
 }
 
 #[test]

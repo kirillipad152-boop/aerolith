@@ -444,6 +444,14 @@ final class Hull {
         return best;
     }
 
+    /** Exact narrow-phase ownership for points inside a collision box (a clip only finds an entering face). */
+    boolean solidAt(Vec3 point) {
+        for (int index : bodyBoxes.near(new AABB(point, point).inflate(1.0e-6))) {
+            if (parts.get(index).box.contains(point)) return true;
+        }
+        return false;
+    }
+
     Pick pickSolid(Vec3 origin, Vec3 end) {
         Pick best = null;
         for (int index : bodyBoxes.near(new AABB(origin, end).inflate(1.0e-6))) {

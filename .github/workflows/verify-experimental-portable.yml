@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  AEROLITH_VERSION: '0.4.28-experimental.2'
+  AEROLITH_VERSION: '0.4.28-experimental.3'
   CARGO_TERM_COLOR: always
   RUSTUP_TOOLCHAIN: '1.95.0'
   AEROLITH_THREADS: '2'

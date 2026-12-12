@@ -265,19 +265,23 @@ public final class AerolithApi {
     /**
      * Advances the gas simulation around a nozzle by one tick and returns what it found. Call once per game tick, on the
      * server thread, for every nozzle that is firing, with the same {@code key} each time (any object that identifies the
-     * nozzle; the state is kept while it keeps calling and dropped after five seconds of silence). The jet is given as
+     * nozzle). A zero-mass-flow jet stops that key immediately, as does {@link #forgetGas}. Calls may be staggered:
+     * after eight game ticks without a call there is no further injection. The jet is given as
      * for {@link #sampleExhaust}; for a nozzle on a craft, pass the craft as {@code source}.
      *
-     * <p>The simulation runs in a box of 32 metres around the outlet that follows the nozzle as it moves, sees terrain and
-     * the blocks of every craft in the box as walls, and is limited to a time budget per level and tick
-     * ({@link #setGasBudgetMillis}); past the budget the result has status {@link GasSample.Status#BUDGET_EXHAUSTED}.
+     * <p>The local grid follows firing nozzles, sees loaded terrain and nearby craft as walls, and has a time budget per
+     * level ({@link #setGasBudgetMillis}). When a fresh sample is unavailable the result has status
+     * {@link GasSample.Status#BUDGET_EXHAUSTED}. Simulation does not break or apply loads to blocks.
      */
     public static GasSample simulateGas(ServerLevel level, @Nullable CraftHandle source, Object key, ExhaustJet jet) {
         return InternalApi.simulateGas(Objects.requireNonNull(level, "level"), source, Objects.requireNonNull(key, "key"),
                 Objects.requireNonNull(jet, "jet"));
     }
 
-    /** Stops simulating the gas for a nozzle and frees its memory, for instance when its engine is removed. */
+    /**
+     * Stops injection for this key immediately without deleting a shared gas field. Residual gas can move, vent and
+     * cool briefly under the same budget, without returning old nozzle loads. Call on the server thread.
+     */
     public static void forgetGas(ServerLevel level, Object key) {
         InternalApi.forgetGas(Objects.requireNonNull(level, "level"), Objects.requireNonNull(key, "key"));
     }
