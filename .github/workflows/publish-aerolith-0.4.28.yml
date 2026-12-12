@@ -1,0 +1,45 @@
+name: Publish stable Aerolith 0.4.28
+on:
+  push:
+    branches: ['release-build/aerolith-0.4.28']
+    paths: ['.github/workflows/publish-aerolith-0.4.28.yml']
+
+permissions: {}
+concurrency: aerolith-publish-stable-0.4.28
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Publish the verified build only if the tested source is on the default branch
+        env:
+          GH_REPO: kirillipad152-boop/aerolith
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/kirillipad152-boop/aerolith/branches/mc-26.3 --jq '.commit.sha')" = 'cb90f87cb5630e29315453091904f3dac2126ff2'
+          gh run view 49016573148 --json headSha,status,conclusion \
+            | jq -e --arg sha 'cb90f87cb5630e29315453091904f3dac2126ff2' '.headSha == $sha and .status == "completed" and .conclusion == "success"'
+          gh run download 49016573148 --name aerolith-0.4.28-verified-portable-mc26.3 --dir payload
+          cd payload
+          test "$(cat source-commit.txt)" = 'cb90f87cb5630e29315453091904f3dac2126ff2'
+          sha256sum -c 'aerolith-0.4.28-mc26.3.jar.sha256'
+          unzip -t 'aerolith-0.4.28-mc26.3.jar' natives/linux-x86_64/libaerolith_physics.so natives/windows-x86_64/aerolith_physics.dll natives/macos-aarch64/libaerolith_physics.dylib natives/macos-x86_64/libaerolith_physics.dylib
+          cat > notes.md <<'EOF'
+          Stable Aerolith for **Minecraft 26.3 / NeoForge 26.3.0.118 or newer**, with Java 25. Download the `-mc26.3.jar` asset and replace the old Aerolith JAR in `mods` after backing up any existing worlds.
+
+          - Faster gas setup and large dense contact batches without lowering solver settings. On a dedicated test server, the mean native step during dense impacts with 2,048 craft fell from about 85 ms to 68 ms (four workers). This is not a TPS guarantee.
+          - Add-on APIs for staging, live docking, and cached flight telemetry. Staging preserves the original motion and cargo; docking does not move the hulls or merge their inventories, and links do not persist across reloads.
+          - An aligned, parked construct can be restored to ordinary blocks with its inventory using `/aerolith dephysicalize` or the API. Obstructed or unsafe restoration is refused.
+          - One JAR includes Linux and Windows x86-64, Mac Apple Silicon, and Mac Intel.
+
+          All 105 Minecraft GameTests passed independently on Linux and both Mac architectures. The same combined JAR passed the JNI physics check on all four targets, including Windows. A dedicated-server upgrade from 0.4.27 preserved the saved craft, ballast, and chest inventory. Third-party Juno itself was not tested.
+
+          [Build and test results](https://github.com/kirillipad152-boop/aerolith/actions/runs/49016573148) · [Add-on integration guide](https://github.com/kirillipad152-boop/aerolith/blob/cb90f87cb5630e29315453091904f3dac2126ff2/docs/juno-craft-integration.md)
+          EOF
+          gh release create 'v0.4.28-mc26.3' 'aerolith-0.4.28-mc26.3.jar' 'aerolith-0.4.28-mc26.3.jar.sha256' --target 'cb90f87cb5630e29315453091904f3dac2126ff2' --latest --title 'Aerolith 0.4.28 for Minecraft 26.3' --notes-file notes.md
