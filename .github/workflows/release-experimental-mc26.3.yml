@@ -1,0 +1,101 @@
+name: Aerolith 0.4.28-experimental.1 experimental release
+on:
+  push:
+    branches: [experimental/mc-26.3-physics-perf]
+    paths: ['.github/workflows/release-experimental-mc26.3.yml']
+permissions: {}
+concurrency: aerolith-release-0.4.28-experimental.1
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: '1.95.0'
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and verify Linux and Windows natives
+        run: |
+          python -m pip install ziglang==0.17.1
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup target add x86_64-pc-windows-gnu
+          ./gradlew --no-daemon build -PwindowsNatives
+          mkdir -p payload/smoke/dev/aerolith
+          cp build/libs/aerolith-0.4.28-experimental.1.jar payload/aerolith-0.4.28-experimental.1-mc26.3.jar
+          cp build/classes/java/test/dev/aerolith/NativeSmoke.class payload/smoke/dev/aerolith/
+          JAR=payload/aerolith-0.4.28-experimental.1-mc26.3.jar
+          unzip -t "$JAR" natives/linux-x86_64/libaerolith_physics.so natives/windows-x86_64/aerolith_physics.dll
+          (cd payload && sha256sum aerolith-0.4.28-experimental.1-mc26.3.jar > aerolith-0.4.28-experimental.1-mc26.3.jar.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aerolith-0.4.28-experimental.1-release-payload
+          path: payload
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-smoke:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/download-artifact@v4
+        with:
+          name: aerolith-0.4.28-experimental.1-release-payload
+          path: payload
+      - name: Verify the exact release JAR on Windows JVM
+        shell: pwsh
+        run: |
+          $jar = "payload/aerolith-0.4.28-experimental.1-mc26.3.jar"
+          $expected = ((Get-Content "$jar.sha256") -split "\s+")[0]
+          if ((Get-FileHash $jar -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw "SHA-256 mismatch" }
+          java -Xcheck:jni --enable-native-access=ALL-UNNAMED -cp "payload/smoke;$jar" dev.aerolith.NativeSmoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  publish:
+    needs: [build, windows-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: aerolith-0.4.28-experimental.1-release-payload
+          path: payload
+      - name: Publish the verified artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: kirillipad152-boop/aerolith
+        run: |
+          set -euo pipefail
+          cd payload
+          sha256sum -c aerolith-0.4.28-experimental.1-mc26.3.jar.sha256
+          cat > notes.md <<'EOF'
+          **Experimental pre-release** for Minecraft 26.3 / NeoForge 26.3.0.118+, Java 25.
+          Use a test world or backup; this does not replace the stable release.
+
+          - Speeds up large batches of rigid-body contacts without reducing solver accuracy, iteration count, or collision rules.
+          - Reduces gas-grid setup and bookkeeping costs. Performance gains depend on the scene; this is not a blanket 100x speed-up.
+          - On a dedicated Minecraft server with 2,048 craft in one connected contact group, mean native physics step time during impacts fell from about 85 ms to 68 ms (four workers). The scene still missed physics steps; stable 20 physics steps per second is not guaranteed.
+          - The positions, orientations, and velocities of all 2,048 craft matched the reference after 32 controlled steps on the dedicated server.
+          - Includes Linux and Windows x86-64 native libraries. The exact JAR was checked on both Linux and a Windows JVM.
+
+          See [the dedicated-server benchmarks](https://github.com/kirillipad152-boop/aerolith/blob/v0.4.28-experimental.1-mc26.3/docs/dense-contact-server.md) and [gas validation](https://github.com/kirillipad152-boop/aerolith/blob/v0.4.28-experimental.1-mc26.3/docs/gas-performance-validation.md).
+          EOF
+          gh release create v0.4.28-experimental.1-mc26.3 aerolith-0.4.28-experimental.1-mc26.3.jar aerolith-0.4.28-experimental.1-mc26.3.jar.sha256 --target "$GITHUB_SHA" --prerelease --latest=false --title 'Aerolith 0.4.28-experimental.1 for Minecraft 26.3' --notes-file notes.md

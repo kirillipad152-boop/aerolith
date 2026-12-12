@@ -1,6 +1,7 @@
 package dev.aerolith.gas;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 
 /**
@@ -55,27 +56,136 @@ public final class GasLayout {
      * the points sorted, so that the result does not depend on the order the nozzles asked in.
      */
     public static List<List<Integer>> cluster(List<double[]> points) {
-        var clusters = new ArrayList<List<Integer>>();
-        for (int i = 0; i < points.size(); i++) {
-            double[] p = points.get(i);
-            List<Integer> home = null;
-            for (var c : clusters) {
-                double near = Double.MAX_VALUE;
-                double[] min = p.clone(), max = p.clone();
-                for (int j : c) {
-                    double[] o = points.get(j);
-                    near = Math.min(near, Math.sqrt((o[0] - p[0]) * (o[0] - p[0]) + (o[1] - p[1]) * (o[1] - p[1]) + (o[2] - p[2]) * (o[2] - p[2])));
-                    for (int a = 0; a < 3; a++) { min[a] = Math.min(min[a], o[a]); max[a] = Math.max(max[a], o[a]); }
+        var result = new ArrayList<List<Integer>>();
+        var groups = new ArrayList<Cluster>();
+        // Most small craft have only a handful of nozzles, so avoid building a
+        // spatial index until scanning past groups would be more expensive.
+        var buckets = points.size() >= 64 ? new HashMap<Bucket, ArrayList<BucketGroup>>() : null;
+        // Stored keys never change; this one is only used for lookups.
+        var probe = buckets == null ? null : new Bucket(0, 0, 0);
+        double[][] positions = points.toArray(double[][]::new);
+        for (int i = 0; i < positions.length; i++) {
+            double[] p = positions[i];
+            boolean finite = Double.isFinite(p[0]) && Double.isFinite(p[1]) && Double.isFinite(p[2]);
+            Bucket at = finite && buckets != null ? Bucket.of(p) : null;
+            Cluster home = null;
+            if (at != null) {
+                int first = groups.size();
+                search:
+                for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) for (int dz = -1; dz <= 1; dz++) {
+                    probe.set(at.x + dx, at.y + dy, at.z + dz);
+                    var local = buckets.get(probe);
+                    if (local == null) continue;
+                    for (BucketGroup candidates : local) {
+                        var g = candidates.group;
+                        if (g.index >= first || !g.fits(p)) continue;
+                        for (double[] q : candidates.points) {
+                            if (!near(p, q)) continue;
+                            first = g.index;
+                            home = g;
+                            if (first == 0) break search;
+                            break;
+                        }
+                    }
                 }
-                if (near <= JOIN && max[0] - min[0] <= MAX_EXTENT && max[1] - min[1] <= MAX_EXTENT && max[2] - min[2] <= MAX_EXTENT) {
-                    home = c;
-                    break;
+            } else if (finite) {
+                search:
+                for (Cluster g : groups) {
+                    if (!g.fits(p)) continue;
+                    for (int j : g.members) {
+                        if (near(p, positions[j])) {
+                            home = g;
+                            break search;
+                        }
+                    }
                 }
             }
-            if (home == null) clusters.add(home = new ArrayList<>());
-            home.add(i);
+            if (home == null) {
+                home = new Cluster(groups.size(), p);
+                groups.add(home);
+                result.add(home.members);
+            }
+            home.add(i, p);
+            if (at != null) {
+                var local = buckets.computeIfAbsent(at, unused -> new ArrayList<>());
+                BucketGroup entry = null;
+                for (BucketGroup group : local) {
+                    if (group.group == home) {
+                        entry = group;
+                        break;
+                    }
+                }
+                if (entry == null) {
+                    entry = new BucketGroup(home, new ArrayList<>());
+                    local.add(entry);
+                }
+                entry.points.add(p);
+            }
         }
-        return clusters;
+        return result;
+    }
+
+    private static boolean near(double[] a, double[] b) {
+        double x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+        // Keep sqrt's rounding at the inclusive JOIN boundary.
+        return Math.sqrt(x * x + y * y + z * z) <= JOIN;
+    }
+
+    /** Power-of-two side greater than JOIN, so any eligible pair is in neighboring buckets. */
+    private static final class Bucket {
+        long x, y, z;
+
+        Bucket(long x, long y, long z) {
+            set(x, y, z);
+        }
+
+        void set(long x, long y, long z) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+        }
+
+        static Bucket of(double[] p) {
+            return new Bucket((long) Math.floor(p[0] / 16), (long) Math.floor(p[1] / 16), (long) Math.floor(p[2] / 16));
+        }
+
+        @Override public boolean equals(Object other) {
+            return other instanceof Bucket b && x == b.x && y == b.y && z == b.z;
+        }
+
+        @Override public int hashCode() {
+            long mixed = x * 0x9e3779b97f4a7c15L ^ y * 0xc2b2ae3d27d4eb4fL ^ z * 0x165667b19e3779f9L;
+            return (int) (mixed ^ (mixed >>> 32));
+        }
+    }
+
+    private record BucketGroup(Cluster group, ArrayList<double[]> points) {}
+
+    private static final class Cluster {
+        final int index;
+        final double[] min;
+        final double[] max;
+        final ArrayList<Integer> members = new ArrayList<>();
+
+        Cluster(int index, double[] p) {
+            this.index = index;
+            min = p.clone();
+            max = p.clone();
+        }
+
+        boolean fits(double[] p) {
+            return Math.max(p[0], max[0]) - Math.min(p[0], min[0]) <= MAX_EXTENT
+                    && Math.max(p[1], max[1]) - Math.min(p[1], min[1]) <= MAX_EXTENT
+                    && Math.max(p[2], max[2]) - Math.min(p[2], min[2]) <= MAX_EXTENT;
+        }
+
+        void add(int i, double[] p) {
+            members.add(i);
+            for (int a = 0; a < 3; a++) {
+                min[a] = Math.min(min[a], p[a]);
+                max[a] = Math.max(max[a], p[a]);
+            }
+        }
     }
 
     /**

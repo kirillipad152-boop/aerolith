@@ -396,7 +396,7 @@ impl GasGrid {
             open_air: vec![0; cells],
             open_sponge: vec![0; cells],
             open_sponge_cells: Vec::new(),
-            flood_queue: vec![0; cells],
+            flood_queue: Vec::new(),
             cg_q: vec![0.0; cells],
             cg_r: vec![0.0; cells],
             cg_d: vec![0.0; cells],
@@ -519,21 +519,34 @@ impl GasGrid {
         if mask.len() != self.solid.len() {
             return Err(Fault::Argument("mask has the wrong size"));
         }
+        // SAFETY: i8 and u8 have identical size/alignment and every byte is valid
+        // in both types. The slice is read-only and has the lifetime of the input.
+        let raw_mask = unsafe { std::slice::from_raw_parts(mask.as_ptr().cast::<u8>(), mask.len()) };
         let base = self.density_floor.max(self.ambient_density);
         let p_amb = self.ambient_pressure();
         let mut changed = false;
-        for (i, &m) in mask.iter().enumerate() {
-            let v = u8::from(m != 0);
-            if self.solid[i] == v {
+        // A refresh usually changes a few cells near the moving craft, or none.
+        // Match unchanged groups of binary cells with a byte-wise comparison;
+        // non-binary inputs still go through the public zero/nonzero rule.
+        const GROUP: usize = 64;
+        for (group, (solid, input)) in self.solid.chunks_mut(GROUP).zip(raw_mask.chunks(GROUP)).enumerate() {
+            if solid == input {
                 continue;
             }
-            changed = true;
-            self.solid[i] = v;
-            if v != 0 {
-                self.rho[i] = base;
-                self.p[i] = p_amb;
-                self.heat[i] = 0.0;
-                self.fume[i] = 0.0;
+            for (i, (prior, &m)) in solid.iter_mut().zip(input).enumerate() {
+                let v = u8::from(m != 0);
+                if *prior == v {
+                    continue;
+                }
+                *prior = v;
+                changed = true;
+                if v != 0 {
+                    let c = group * GROUP + i;
+                    self.rho[c] = base;
+                    self.p[c] = p_amb;
+                    self.heat[c] = 0.0;
+                    self.fume[c] = 0.0;
+                }
             }
         }
         if changed {
@@ -1122,34 +1135,38 @@ impl GasGrid {
         let sy = nx;
         let sz = nx * ny;
 
+        // A cell's geometry participation is shared by six neighbours. Compute
+        // it once instead of repeatedly checking two masks in the hot stencil.
+        // open_air is scratch here: it is fully initialized again by the
+        // connectivity pass below before any consumer can read it.
+        for ((fluid, &solid), &region) in self.open_air.iter_mut().zip(&self.solid).zip(&self.region) {
+            *fluid = (1 - solid) & region;
+        }
+        let fluid = &self.open_air;
         for z in 0..nz {
+            let (behind, back_bit) = if z == 0 { (z, 0) } else { (z - 1, 16) };
+            let (ahead, front_bit) = if z + 1 == nz { (z, 0) } else { (z + 1, 32) };
             for y in 0..ny {
-                let row = (z * ny + y) * nx;
-                for x in 0..nx {
-                    let c = row + x;
-                    let mut mask = 0u8;
-                    if self.solid[c] == 0 && self.region[c] != 0 {
-                        if x > 0 && self.solid[c - 1] == 0 && self.region[c - 1] != 0 {
-                            mask |= 1;
-                        }
-                        if x + 1 < nx && self.solid[c + 1] == 0 && self.region[c + 1] != 0 {
-                            mask |= 2;
-                        }
-                        if y > 0 && self.solid[c - sy] == 0 && self.region[c - sy] != 0 {
-                            mask |= 4;
-                        }
-                        if y + 1 < ny && self.solid[c + sy] == 0 && self.region[c + sy] != 0 {
-                            mask |= 8;
-                        }
-                        if z > 0 && self.solid[c - sz] == 0 && self.region[c - sz] != 0 {
-                            mask |= 16;
-                        }
-                        if z + 1 < nz && self.solid[c + sz] == 0 && self.region[c + sz] != 0 {
-                            mask |= 32;
-                        }
-                    }
-                    self.fluid_mask[c] = mask;
+                let (below, bottom_bit) = if y == 0 { (y, 0) } else { (y - 1, 4) };
+                let (above, top_bit) = if y + 1 == ny { (y, 0) } else { (y + 1, 8) };
+                let row = z * sz + y * sy;
+                let cells = |z, y| {
+                    let i = z * sz + y * sy;
+                    &fluid[i..i + nx]
+                };
+                let middle = cells(z, y);
+                let bottom = cells(z, below);
+                let top = cells(z, above);
+                let back = cells(behind, y);
+                let front = cells(ahead, y);
+                let masks = &mut self.fluid_mask[row..row + nx];
+                let yz_mask = |x| (bottom[x] * bottom_bit) | (top[x] * top_bit) | (back[x] * back_bit) | (front[x] * front_bit);
+                masks[0] = middle[0] * ((middle[1] << 1) | yz_mask(0));
+                for (i, dst) in masks[1..nx - 1].iter_mut().enumerate() {
+                    let x = i + 1;
+                    *dst = middle[x] * (middle[x - 1] | (middle[x + 1] << 1) | yz_mask(x));
                 }
+                masks[nx - 1] = middle[nx - 1] * (middle[nx - 2] | yz_mask(nx - 1));
             }
         }
 
@@ -1197,13 +1214,13 @@ impl GasGrid {
             }
         }
 
-        self.flood_open_air();
-        self.rebuild_open_sponge();
+        self.rebuild_open_air_and_sponge();
         self.built_version = self.solid_version;
     }
 
-    fn flood_open_air(&mut self) {
-        self.open_air.fill(0);
+    fn rebuild_open_air_and_sponge(&mut self) {
+        self.open_sponge.fill(0);
+        self.open_sponge_cells.clear();
         let nx = self.nx;
         let ny = self.ny;
         let nz = self.nz;
@@ -1212,30 +1229,70 @@ impl GasGrid {
         let mut head = 0usize;
         let mut tail = 0usize;
 
+        let full_region = !self.region.contains(&0);
+        // Flat terrain and isolated plates often have at most one continuous
+        // solid run per x row. Then every fluid cell can reach either x edge
+        // in a straight line. Anything not proved by this test uses the flood.
+        let all_open = full_region && self.solid.chunks_exact(nx).all(|row| {
+            if !row.contains(&1) {
+                return true;
+            }
+            let first = row.iter().position(|&v| v == 1).unwrap();
+            let last = row.iter().rposition(|&v| v == 1).unwrap();
+            !row[first..=last].contains(&0)
+        });
+        if all_open {
+            for (open, &solid) in self.open_air.iter_mut().zip(&self.solid) {
+                *open = 1 - solid;
+            }
+        } else {
+            self.open_air.fill(0);
+            self.flood_queue.resize(self.solid.len(), 0);
+        }
+
+        // The seeds of the connected open-air search are exactly the cells
+        // needed for Layer 2 of the sponge. Collect both in the same scan.
+        let bnx = self.bnx;
+        let bny = self.bny;
+        let mut seed = |x: usize, y: usize, z: usize, c: usize| {
+            if self.solid[c] == 0 && self.region[c] != 0 {
+                if !all_open {
+                    self.open_air[c] = 1;
+                    self.flood_queue[tail] = c;
+                    tail += 1;
+                }
+                self.open_sponge[c] = 2;
+                let b = ((z >> 2) * bny + (y >> 2)) * bnx + (x >> 2);
+                self.open_sponge_cells.push((c as u32, b as u32));
+            }
+        };
         for z in 0..nz {
             let z_edge = z == 0 || z == nz - 1;
             for y in 0..ny {
                 let yz_edge = z_edge || y == 0 || y == ny - 1;
                 let row = (z * ny + y) * nx;
-                for x in 0..nx {
-                    let c = row + x;
-                    if self.solid[c] != 0 || self.region[c] == 0 {
-                        continue;
+                if yz_edge {
+                    for x in 0..nx {
+                        seed(x, y, z, row + x);
                     }
-                    let on_open_exit = yz_edge
-                        || x == 0
-                        || x == nx - 1
-                        || (self.solid[c - 1] == 0 && self.region[c - 1] == 0)
-                        || (self.solid[c + 1] == 0 && self.region[c + 1] == 0)
-                        || (self.solid[c - sy] == 0 && self.region[c - sy] == 0)
-                        || (self.solid[c + sy] == 0 && self.region[c + sy] == 0)
-                        || (self.solid[c - sz] == 0 && self.region[c - sz] == 0)
-                        || (self.solid[c + sz] == 0 && self.region[c + sz] == 0);
-                    if on_open_exit && self.open_air[c] == 0 {
-                        self.open_air[c] = 1;
-                        self.flood_queue[tail] = c;
-                        tail += 1;
+                } else {
+                    seed(0, y, z, row);
+                    // A box with no cut-outs has no interior rows venting to an exit.
+                    if !full_region {
+                        for x in 1..nx - 1 {
+                            let c = row + x;
+                            if (self.solid[c - 1] == 0 && self.region[c - 1] == 0)
+                                || (self.solid[c + 1] == 0 && self.region[c + 1] == 0)
+                                || (self.solid[c - sy] == 0 && self.region[c - sy] == 0)
+                                || (self.solid[c + sy] == 0 && self.region[c + sy] == 0)
+                                || (self.solid[c - sz] == 0 && self.region[c - sz] == 0)
+                                || (self.solid[c + sz] == 0 && self.region[c + sz] == 0)
+                            {
+                                seed(x, y, z, c);
+                            }
+                        }
                     }
+                    seed(nx - 1, y, z, row + nx - 1);
                 }
             }
         }
@@ -1275,45 +1332,6 @@ impl GasGrid {
                 tail += 1;
             }
         }
-    }
-
-    fn rebuild_open_sponge(&mut self) {
-        self.open_sponge.fill(0);
-        self.open_sponge_cells.clear();
-        let nx = self.nx;
-        let ny = self.ny;
-        let nz = self.nz;
-        let sy = nx;
-        let sz = nx * ny;
-
-        // Layer 2: outermost fluid cells touching the open domain boundary or open region exits.
-        for z in 0..nz {
-            let z_edge = z == 0 || z == nz - 1;
-            for y in 0..ny {
-                let yz_edge = z_edge || y == 0 || y == ny - 1;
-                let row = (z * ny + y) * nx;
-                for x in 0..nx {
-                    let c = row + x;
-                    if self.open_air[c] == 0 || self.solid[c] != 0 || self.region[c] == 0 {
-                        continue;
-                    }
-                    let outer_exit = yz_edge
-                        || x == 0
-                        || x == nx - 1
-                        || (self.solid[c - 1] == 0 && self.region[c - 1] == 0)
-                        || (self.solid[c + 1] == 0 && self.region[c + 1] == 0)
-                        || (self.solid[c - sy] == 0 && self.region[c - sy] == 0)
-                        || (self.solid[c + sy] == 0 && self.region[c + sy] == 0)
-                        || (self.solid[c - sz] == 0 && self.region[c - sz] == 0)
-                        || (self.solid[c + sz] == 0 && self.region[c + sz] == 0);
-                    if outer_exit {
-                        self.open_sponge[c] = 2;
-                        let brick = self.brick_of(x, y, z);
-                        self.open_sponge_cells.push((c as u32, brick as u32));
-                    }
-                }
-            }
-        }
 
         // Layer 1: one open cell inward from Layer 2 to damp outgoing waves smoothly without sealed-room leakage.
         let layer2_count = self.open_sponge_cells.len();
@@ -1321,7 +1339,8 @@ impl GasGrid {
             let c = self.open_sponge_cells[idx].0 as usize;
             let m = self.fluid_mask[c];
             let mut try_push = |nb: usize| {
-                if self.open_air[nb] != 0 && self.open_sponge[nb] == 0 {
+                // fluid_mask guarantees this cell is connected to its open seed.
+                if self.open_sponge[nb] == 0 {
                     self.open_sponge[nb] = 1;
                     let brick = self.brick_of(nb % nx, (nb / nx) % ny, nb / sz);
                     self.open_sponge_cells.push((nb as u32, brick as u32));
@@ -3868,6 +3887,75 @@ fn shift_field(a: &mut [f32], nx: usize, ny: usize, dx: i32, dy: i32, dz: i32, f
     }
     if dx != 0 {
         for row in a.chunks_exact_mut(nx) { slide(row, dx, 1); }
+    }
+}
+
+#[test]
+fn open_air_and_sponge_match_a_reference_search_for_open_and_sealed_geometry() {
+    use std::collections::VecDeque;
+
+    let [nx, ny, nz] = [9, 7, 5];
+    let dirs = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+    let mut random = 0xcafe_babe_u32;
+    let mut grid = GasGrid::new(nx, ny, nz, 1.0).unwrap();
+    let cells = nx * ny * nz;
+    for scene in 0..64 {
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let c = grid.index(x, y, z);
+                    random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    grid.solid[c] = u8::from(match scene {
+                        0 => false,
+                        1 => y == 1 || (y == 3 && (2..7).contains(&x)),
+                        2 => (2..=4).contains(&x) && (2..=4).contains(&y) && (1..=3).contains(&z)
+                            && (x != 3 || y != 3 || z != 2), // fully sealed center
+                        _ => random >> 28 >= 11,
+                    });
+                    grid.region[c] = u8::from(scene < 32 || (random >> 24) & 7 != 0);
+                }
+            }
+        }
+        grid.rebuild_walls();
+        // Search from open faces and cut-outs, using xyz coordinates directly
+        // rather than the solver's cached bit masks and fast-path assumption.
+        let neighbours = |c: usize| {
+            let at = [c % nx, (c / nx) % ny, c / (nx * ny)];
+            dirs.into_iter().map(move |d| {
+                let x = at[0].checked_add_signed(d[0])?;
+                let y = at[1].checked_add_signed(d[1])?;
+                let z = at[2].checked_add_signed(d[2])?;
+                (x < nx && y < ny && z < nz).then_some((z * ny + y) * nx + x)
+            })
+        };
+        let open_cell = |c: usize| grid.solid[c] == 0 && grid.region[c] != 0;
+        let mut open = vec![0; cells];
+        let mut sponge = vec![0; cells];
+        let mut queue = VecDeque::new();
+        for c in 0..cells {
+            if open_cell(c) && neighbours(c).any(|n| n.is_none_or(|n| grid.solid[n] == 0 && grid.region[n] == 0)) {
+                open[c] = 1;
+                sponge[c] = 2;
+                queue.push_back(c);
+            }
+        }
+        for &c in &queue {
+            for n in neighbours(c).flatten().filter(|&n| open_cell(n)) {
+                if sponge[n] == 0 {
+                    sponge[n] = 1;
+                }
+            }
+        }
+        while let Some(c) = queue.pop_front() {
+            for n in neighbours(c).flatten().filter(|&n| open_cell(n)) {
+                if open[n] == 0 {
+                    open[n] = 1;
+                    queue.push_back(n);
+                }
+            }
+        }
+        assert_eq!(grid.open_air, open, "scene {scene}");
+        assert_eq!(grid.open_sponge, sponge, "scene {scene}");
     }
 }
 

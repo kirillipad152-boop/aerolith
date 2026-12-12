@@ -18,13 +18,19 @@ public class GasStepBench {
     private static long now() { return SINGLE ? GasDomain.cpuNanos() : System.nanoTime(); }
 
     public static void main(String[] args) throws Exception {
-        for (String scene : List.of("free", "pad", "wet-pad", "mouth", "moving", "large-wet")) run(scene);
+        List<String> all = List.of("free", "pad", "wet-pad", "mouth", "moving", "large-wet", "moving-walls", "idle-walls");
+        for (String scene : args.length == 0 ? all : List.of(args)) {
+            if (!all.contains(scene)) throw new IllegalArgumentException("Unknown scene: " + scene);
+            run(scene);
+        }
     }
 
     private static void run(String scene) throws Exception {
         boolean moving = scene.equals("moving"), pad = !scene.equals("free");
-        boolean large = scene.equals("large-wet");
-        boolean wet = scene.equals("wet-pad") || moving || large;
+        boolean idle = scene.equals("idle-walls");
+        boolean movingWalls = idle || scene.equals("moving-walls");
+        boolean large = scene.equals("large-wet") || movingWalls;
+        boolean wet = scene.equals("wet-pad") || moving || scene.equals("large-wet");
         boolean mouth = scene.equals("mouth");
         GasDomain d = large ? new GasDomain(64, 22, 64) : moving ? new GasDomain(25, 17, 23)
                 : pad ? new GasDomain(40, 16, 40) : new GasDomain(24);
@@ -54,6 +60,16 @@ public class GasStepBench {
                     if (t == 58) g.setAmbientDensity(0.7f);
                     d.craft[d.cell(x + 2, y - 1, z)] = (byte) ((t / 8) & 1);
                 }
+                if (movingWalls) {
+                    // Toggle two adjacent positions for a craft deck. Test both a busy
+                    // pressure solve and a quiet domain that still needs new topology.
+                    int oldY = y - 2 + ((t & 1) ^ 1);
+                    int newY = y - 2 + (t & 1);
+                    for (int dz = -4; dz <= 4; dz++) for (int dx = -4; dx <= 4; dx++) {
+                        d.craft[d.cell(x + dx, oldY, z + dz)] = 0;
+                        d.craft[d.cell(x + dx, newY, z + dz)] = 1;
+                    }
+                }
                 float dt = moving && (t & 4) == 0 ? 0.05f : 0.10f;
                 long a = now();
                 d.commitSolids(open);
@@ -61,7 +77,7 @@ public class GasStepBench {
                 for (int e = 0; e < engines; e++) {
                     double dx = engines == 1 ? 0 : (e % 3 - 1) * 3;
                     double dz = engines == 1 ? 0 : (e / 3 - 1) * 3;
-                    if (!moving || t < 69 || t > 76)
+                    if (!idle && (!moving || t < 69 || t > 76))
                         d.inject(x + 0.5 + dx, y + 0.5, z + 0.5 + dz, 0, -1, 0, 0.42, 120, 3000, 2000, dt);
                 }
                 if (wet) for (int sign = -1; sign <= 1; sign += 2) {
@@ -92,7 +108,9 @@ public class GasStepBench {
                 if (t == 0 || t == 32 || t == 59 || t == warm + steps - 1) fields(g, digest);
             }
         }
-        if ((wet ? !(steam > 0) : steam != 0) || iterations == 0) throw new AssertionError(scene);
+        if ((wet ? !(steam > 0) : steam != 0) || (idle ? iterations != 0 || cells != 0 : iterations == 0)) {
+            throw new AssertionError(scene);
+        }
         System.out.printf(Locale.ROOT, "%s work=%.3f solver=%.3f walls=%.3f ms/step cells=%.0f iterations=%.2f "
                         + "steam=%.6f kg sha256=%s%n", scene, work / 1e6 / steps, solve / 1e6 / steps,
                 walls / 1e6 / steps, (double) cells / steps, (double) iterations / steps, steam, HexFormat.of().formatHex(sha.digest()));

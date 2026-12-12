@@ -592,7 +592,7 @@ impl ContactConstraintsSet {
             manifold_indices,
         );
 
-        self.build_all_constraints(bodies, multibody_joints, manifolds);
+        self.build_all_constraints(bodies, multibody_joints, manifolds, false);
     }
 
     pub fn init_colored(
@@ -636,7 +636,7 @@ impl ContactConstraintsSet {
             min_par_constraints,
         );
 
-        self.build_all_constraints(bodies, multibody_joints, manifolds);
+        self.build_all_constraints(bodies, multibody_joints, manifolds, self.color_plan.active);
 
         if self.color_plan.active {
             Self::fill_prefix(&self.velocity_constraints, &mut self.color_plan.two_scalar_slots);
@@ -757,13 +757,16 @@ impl ContactConstraintsSet {
         bodies: &RigidBodySet,
         multibody_joints: &MultibodyJointSet,
         manifolds: &[&mut ContactManifold],
+        parallel: bool,
     ) {
         let mut jacobian_id = 0;
 
         #[cfg(feature = "simd-is-enabled")]
         {
-            self.simd_compute_constraints(bodies, manifolds);
+            self.simd_compute_constraints(bodies, manifolds, parallel);
         }
+        #[cfg(not(feature = "simd-is-enabled"))]
+        let _ = parallel;
         self.compute_constraints(bodies, manifolds);
         self.compute_generic_constraints(bodies, multibody_joints, manifolds, &mut jacobian_id);
 
@@ -816,46 +819,61 @@ impl ContactConstraintsSet {
         &mut self,
         bodies: &RigidBodySet,
         manifolds_all: &[&mut ContactManifold],
+        parallel: bool,
     ) {
-        let total_num_constraints = self
-            .interaction_groups
-            .simd_interactions
-            .chunks_exact(SIMD_WIDTH)
-            .map(|i| ConstraintsCounts::from_contacts(manifolds_all[i[0]]).num_constraints)
-            .sum();
-
+        let ids = &self.interaction_groups.simd_interactions;
+        let count = |ids: &[usize]| -> usize {
+            ids.chunks_exact(SIMD_WIDTH)
+                .map(|i| ConstraintsCounts::from_contacts(manifolds_all[i[0]]).num_constraints)
+                .sum()
+        };
+        let total = count(ids);
         unsafe {
-            reset_buffer(
-                &mut self.simd_velocity_constraints_builder,
-                total_num_constraints,
-            );
-            reset_buffer(&mut self.simd_velocity_constraints, total_num_constraints);
+            reset_buffer(&mut self.simd_velocity_constraints_builder, total);
+            reset_buffer(&mut self.simd_velocity_constraints, total);
         }
+        let generate = |ids: &[usize], builders: &mut [TwoBodyConstraintBuilderSimd],
+                        constraints: &mut [TwoBodyConstraintSimd]| {
+            let mut at = 0;
+            for batch in ids.chunks_exact(SIMD_WIDTH) {
+                let n = ConstraintsCounts::from_contacts(manifolds_all[batch[0]]).num_constraints;
+                let id = gather![|i| batch[i]];
+                let manifolds = gather![|i| &*manifolds_all[batch[i]]];
+                TwoBodyConstraintBuilderSimd::generate(
+                    id, manifolds, bodies,
+                    &mut builders[at..at + n], &mut constraints[at..at + n],
+                );
+                at += n;
+            }
+            assert_eq!(at, builders.len());
+        };
 
-        let mut curr_start = 0;
-
-        for manifolds_i in self
-            .interaction_groups
-            .simd_interactions
-            .chunks_exact(SIMD_WIDTH)
-        {
-            let num_to_add =
-                ConstraintsCounts::from_contacts(manifolds_all[manifolds_i[0]]).num_constraints;
-            let manifold_id = gather![|ii| manifolds_i[ii]];
-            let manifolds = gather![|ii| &*manifolds_all[manifolds_i[ii]]];
-
-            TwoBodyConstraintBuilderSimd::generate(
-                manifold_id,
-                manifolds,
-                bodies,
-                &mut self.simd_velocity_constraints_builder[curr_start..],
-                &mut self.simd_velocity_constraints[curr_start..],
-            );
-
-            curr_start += num_to_add;
+        // Constraint assembly is read-only on the bodies and manifolds; only
+        // output rows are written. Assign each chunk its original exact slice,
+        // so neither the order of the solve nor the reduction order changes.
+        #[cfg(feature = "parallel")]
+        if parallel && ids.len() >= 512 * SIMD_WIDTH && rayon::current_num_threads() > 1 {
+            let mut builders = self.simd_velocity_constraints_builder.as_mut_slice();
+            let mut constraints = self.simd_velocity_constraints.as_mut_slice();
+            rayon::scope(|scope| {
+                for input in ids.chunks(128 * SIMD_WIDTH) {
+                    let n = count(input);
+                    let (b, rest_b) = builders.split_at_mut(n);
+                    let (c, rest_c) = constraints.split_at_mut(n);
+                    builders = rest_b;
+                    constraints = rest_c;
+                    let generate = &generate;
+                    scope.spawn(move |_| {
+                        enable_flush_to_zero!();
+                        generate(input, b, c);
+                    });
+                }
+            });
+            return;
         }
-
-        assert_eq!(curr_start, total_num_constraints);
+        #[cfg(not(feature = "parallel"))]
+        let _ = parallel;
+        generate(ids, &mut self.simd_velocity_constraints_builder, &mut self.simd_velocity_constraints);
     }
 
     fn compute_constraints(

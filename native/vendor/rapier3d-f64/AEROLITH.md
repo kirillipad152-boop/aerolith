@@ -14,6 +14,9 @@ Rapier 0.26.1 (Apache-2.0, see LICENSE) with changes for Aerolith, each marked A
   is split across workers, and the conjugate-gradient sums are combined at a barrier (`parallel_colored.rs`). This fixed
   team is only used with at least 512 active contact manifolds per worker, and needs at least three workers for
   time-budgeted solving. Independent islands still run in parallel.
+- large two-body SIMD batches in the colored solver build their constraint rows in
+  parallel, writing disjoint slices in the original order; contact solving and
+  reduction order are unchanged;
 - broad-phase pair emission (`broad_phase_multi_sap.rs`) and active island contact selection (`narrow_phase.rs`) sort contacts
   deterministically so identical worlds settle reproducibly across runs.
 - the parallel solver's barrier spins briefly, then yields and sleeps if a worker is still waiting to be scheduled.

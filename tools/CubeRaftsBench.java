@@ -1,6 +1,10 @@
 package dev.aerolith;
 
+import java.nio.ByteBuffer;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.Locale;
 
 /** Times native physics while one-block rafts push each other in a pen. No large pusher or idle settling is timed. */
@@ -40,6 +44,10 @@ public final class CubeRaftsBench {
             }
             for (int i = 0; i < 24; i++) NativePhysics.step(world, 0, 0, 0);
             double[] times = new double[ticks - WARMUP];
+            // Compare trajectories across builds with a fixed, deadline-free solver.
+            // Hashing is outside the measurement and disabled in timing runs.
+            MessageDigest trace = Boolean.getBoolean("aerolith.verifyTrace") ? traceDigest() : null;
+            ByteBuffer traceRow = trace == null ? null : ByteBuffer.allocate(count * NativePhysics.RECORD * Double.BYTES);
             for (int tick = 0; tick < ticks; tick++) {
                 boolean alongX = (tick / 16 & 1) == 0;
                 for (int i = 0; i < count; i++) {
@@ -53,6 +61,11 @@ public final class CubeRaftsBench {
                 if (tick >= WARMUP) times[tick - WARMUP] = (System.nanoTime() - start) / 1e6;
                 if (out.length != count * NativePhysics.RECORD) throw new AssertionError("Missing rafts at tick " + tick);
                 for (double value : out) if (!Double.isFinite(value)) throw new AssertionError("Non-finite state");
+                if (trace != null) {
+                    traceRow.clear();
+                    for (double value : out) traceRow.putDouble(value);
+                    trace.update(traceRow.flip());
+                }
                 for (int i = 0; i < out.length; i += NativePhysics.RECORD) {
                     int row = Arrays.binarySearch(ids, (long) out[i]);
                     if (out[i + 2] < 0) throw new AssertionError("Raft " + row + " went through the floor");
@@ -63,13 +76,26 @@ public final class CubeRaftsBench {
                 }
             }
             long moved = Arrays.stream(maxShift).filter(d -> d > .0025).count();
-            if (moved < count * .9) throw new AssertionError("Only " + moved + "/" + count + " rafts moved");
+            // The trace mode measures behavior with no time budget; a few packed rows can stay pinned.
+            if (moved < count * (trace == null ? .9 : .5)) {
+                throw new AssertionError("Only " + moved + "/" + count + " rafts moved");
+            }
             Arrays.sort(times);
             System.out.printf(Locale.ROOT, "CUBES count=%d active=%d displaced=%d mean=%.3f p50=%.3f p95=%.3f max=%.3f%n",
                     count, count, moved, Arrays.stream(times).average().orElseThrow(),
                     times[times.length / 2], times[(int) Math.ceil(times.length * .95) - 1], times[times.length - 1]);
+            if (trace != null) System.out.printf("TRACE count=%d ticks=%d sha256=%s%n",
+                    count, ticks, HexFormat.of().formatHex(trace.digest()));
         } finally {
             NativePhysics.destroyWorld(world);
+        }
+    }
+
+    private static MessageDigest traceDigest() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
         }
     }
 

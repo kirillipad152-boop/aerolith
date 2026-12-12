@@ -1,6 +1,8 @@
 package dev.aerolith.gas;
 
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Random;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
@@ -46,6 +48,71 @@ class GasGroupingTest {
             assertTrue(max - min <= GasLayout.MAX_EXTENT, "extent " + (max - min));
         }
         assertEquals(20, total, "every nozzle is in exactly one group");
+    }
+
+    @Test
+    void spatialClusteringMatchesTheFirstFittingClusterAtBucketAndExtentBoundaries() {
+        var points = new ArrayList<double[]>();
+        for (double x : new double[]{-29, -19, -10, -1, 4, 1, 10, 20, -32, -16, 16, -0.0, Math.nextUp(26d)}) {
+            points.add(new double[]{x, 0, 0});
+        }
+        // Activate the spatial path without moving the tie at x=1.
+        for (int i = 0; i < 80; i++) points.add(new double[]{64 + i * 32, 0, 0});
+        points.add(new double[]{Double.NaN, 0, 0});
+        points.add(new double[]{Double.NEGATIVE_INFINITY, 0, 0});
+        points.add(new double[]{Double.MAX_VALUE, 0, 0});
+        points.add(new double[]{Double.MAX_VALUE, 0, 0});
+        assertEquals(legacyCluster(points), GasLayout.cluster(points));
+        assertEquals(List.of(0, 1, 2, 3, 5), GasLayout.cluster(points).getFirst().subList(0, 5));
+    }
+
+    @Test
+    void spatialAndSmallListClusteringMatchTheOriginalOnRandomizedLayouts() {
+        var random = new Random(0x1451_3604);
+        for (int count : new int[]{8, 63, 64, 250, 2048}) {
+            var points = new ArrayList<double[]>();
+            for (int i = 0; i < count; i++) {
+                int cluster = random.nextInt(50);
+                points.add(new double[]{
+                        (cluster / 7 - 3) * 23 + random.nextDouble(-18, 18),
+                        (cluster % 3 - 1) * 13 + random.nextDouble(-11, 11),
+                        (cluster % 7 - 3) * 27 + random.nextDouble(-20, 20)
+                });
+            }
+            points.sort(Comparator.<double[]>comparingDouble(p -> p[0]).thenComparingDouble(p -> p[2]).thenComparingDouble(p -> p[1]));
+            assertEquals(legacyCluster(points), GasLayout.cluster(points), "outlets=" + count);
+        }
+    }
+
+    /** Original scan: no spatial assumptions, evaluates distance against each existing member. */
+    private static List<List<Integer>> legacyCluster(List<double[]> points) {
+        var clusters = new ArrayList<List<Integer>>();
+        for (int i = 0; i < points.size(); i++) {
+            double[] p = points.get(i);
+            List<Integer> home = null;
+            for (var c : clusters) {
+                double near = Double.MAX_VALUE;
+                double[] min = p.clone(), max = p.clone();
+                for (int j : c) {
+                    double[] o = points.get(j);
+                    double x = o[0] - p[0], y = o[1] - p[1], z = o[2] - p[2];
+                    near = Math.min(near, Math.sqrt(x * x + y * y + z * z));
+                    for (int a = 0; a < 3; a++) {
+                        min[a] = Math.min(min[a], o[a]);
+                        max[a] = Math.max(max[a], o[a]);
+                    }
+                }
+                if (near <= GasLayout.JOIN
+                        && max[0] - min[0] <= GasLayout.MAX_EXTENT && max[1] - min[1] <= GasLayout.MAX_EXTENT
+                        && max[2] - min[2] <= GasLayout.MAX_EXTENT) {
+                    home = c;
+                    break;
+                }
+            }
+            if (home == null) clusters.add(home = new ArrayList<>());
+            home.add(i);
+        }
+        return clusters;
     }
 
     @Test

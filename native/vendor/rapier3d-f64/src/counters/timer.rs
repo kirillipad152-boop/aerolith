@@ -1,13 +1,21 @@
 use std::{
     fmt::{Display, Error, Formatter},
+    sync::LazyLock,
     time::{Duration, Instant},
 };
+
+// AEROLITH: part-level timing only for explicit profiling runs, including shipped builds.
+static PROFILE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("AEROLITH_PROFILE").is_some());
+
+#[inline]
+fn timing_enabled() -> bool {
+    cfg!(feature = "profiler") || *PROFILE
+}
 
 /// A timer.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Timer {
     time: Duration,
-    #[allow(dead_code)] // The field isn’t used if the `profiler` feature isn’t enabled.
     start: Option<Instant>,
 }
 
@@ -27,7 +35,7 @@ impl Timer {
 
     /// Start the timer.
     pub fn start(&mut self) {
-        if cfg!(feature = "profiler") {
+        if timing_enabled() {
             self.time = Duration::from_secs(0);
             self.start = Some(Instant::now());
         }
@@ -35,7 +43,7 @@ impl Timer {
 
     /// Pause the timer.
     pub fn pause(&mut self) {
-        if cfg!(feature = "profiler") {
+        if timing_enabled() {
             if let Some(start) = self.start {
                 self.time += Instant::now().duration_since(start);
             }
@@ -45,7 +53,7 @@ impl Timer {
 
     /// Resume the timer.
     pub fn resume(&mut self) {
-        if cfg!(feature = "profiler") {
+        if timing_enabled() {
             self.start = Some(Instant::now());
         }
     }

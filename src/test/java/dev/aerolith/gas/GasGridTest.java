@@ -31,6 +31,27 @@ class GasGridTest {
     }
 
     @Test
+    void bulkSolidMaskComparesBinaryStateAcrossGroupsAndPartialTail() {
+        try (var grid = new GasGrid(5, 5, 5, 1f)) {
+            byte[] mask = new byte[125];
+            mask[63] = -1;
+            mask[64] = 2;
+            mask[124] = 1;
+            assertTrue(grid.setSolids(mask));
+            assertTrue(grid.isSolid(3, 2, 2));
+            assertTrue(grid.isSolid(4, 2, 2));
+            assertTrue(grid.isSolid(4, 4, 4));
+            mask[63] = 1;
+            mask[64] = -2;
+            assertFalse(grid.setSolids(mask), "different nonzero values have the same topology");
+            mask[64] = 0;
+            assertTrue(grid.setSolids(mask));
+            assertFalse(grid.isSolid(4, 2, 2));
+            assertFalse(grid.setSolids(mask), "repeated refresh has no change");
+        }
+    }
+
+    @Test
     void wallFacesFollowEditsEvenBeforeSteppingAndAtAPartialBrickEdge() {
         try (var grid = new GasGrid(9, 7, 9, 1f)) {
             grid.inject(6, 4, 6, 20, 0, 0, 0, 500, 1, DT);

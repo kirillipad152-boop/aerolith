@@ -1907,8 +1907,10 @@ fn many_stacks_carry_their_load_and_settle_reproducibly() {
     };
     let (mut a, mut b) = (build(), build());
     for _ in 0..200 {
-        a.advance(ZERO).unwrap();
-        b.advance(ZERO).unwrap();
+        // A wall-clock deadline is intentionally nondeterministic on busy hosts.
+        // Its contact-quality guarantees have a separate regression test.
+        a.advance_sampled(ZERO, &[], 0.).unwrap();
+        b.advance_sampled(ZERO, &[], 0.).unwrap();
     }
     for (id, craft) in &a.crafts {
         let (p, q) = (
@@ -2673,3 +2675,6 @@ fn a_body_built_with_extra_mass_matches_one_that_was_given_it_later() {
     built.set_extra_mass(1, &[]).unwrap();
     near(built.bodies[built.crafts[&1].handle].mass(), 400., 1.0e-10);
 }
+
+#[path = "tests/contact_bench.rs"]
+mod contact_bench;

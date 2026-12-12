@@ -272,6 +272,10 @@ struct Craft {
     moved: bool,
 }
 
+// More expensive topology sampling is opt-in and separate from comparisons of tick cost.
+static PROFILE_CONTACT_GRAPH: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("AEROLITH_CONTACT_PROFILE").is_some());
+
 /// Where a tick goes, printed to stderr every 100 ticks when AEROLITH_PROFILE is set. Off by default.
 #[derive(Default)]
 struct Profile {
@@ -279,6 +283,10 @@ struct Profile {
     ticks: u32,
     forces: std::time::Duration,
     pipeline: std::time::Duration,
+    broad: std::time::Duration,
+    narrow: std::time::Duration,
+    solve: std::time::Duration,
+    islands: std::time::Duration,
     rest: std::time::Duration,
     flight: std::time::Duration,
     wakes: u32,
@@ -895,6 +903,38 @@ impl World {
             })
     }
 
+    /// Counts active craft-to-craft contact pairs and the largest connected component.
+    /// The report does not count common contact with terrain as a connection.
+    fn contact_graph_summary(&self) -> (usize, usize) {
+        let indices: rustc_hash::FxHashMap<_, _> = self.crafts.values().enumerate()
+            .map(|(i, craft)| (craft.handle, i)).collect();
+        let mut parent: Vec<_> = (0..indices.len()).collect();
+        let mut sizes = vec![1; parent.len()];
+        fn root(parent: &mut [usize], mut at: usize) -> usize {
+            while parent[at] != at {
+                parent[at] = parent[parent[at]];
+                at = parent[at];
+            }
+            at
+        }
+        let (mut pairs, mut largest) = (0, 0);
+        for pair in self.narrow_phase.contact_pairs().filter(|p| p.has_any_active_contact) {
+            let Some(a) = self.colliders[pair.collider1].parent().and_then(|h| indices.get(&h)) else { continue };
+            let Some(b) = self.colliders[pair.collider2].parent().and_then(|h| indices.get(&h)) else { continue };
+            pairs += 1;
+            let (mut a, mut b) = (root(&mut parent, *a), root(&mut parent, *b));
+            if a != b {
+                if sizes[a] < sizes[b] {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                parent[b] = a;
+                sizes[a] += sizes[b];
+                largest = largest.max(sizes[a]);
+            }
+        }
+        (pairs, largest)
+    }
+
     fn advance(&mut self, wind: Vec3) -> Result<()> {
         self.advance_sampled(wind, &[], *TICK_BUDGET)
     }
@@ -1078,6 +1118,11 @@ impl World {
             });
             if profiling {
                 self.profile.pipeline += mark.elapsed();
+                let counters = &self.pipeline.counters;
+                self.profile.broad += counters.cd.broad_phase_time.time();
+                self.profile.narrow += counters.cd.narrow_phase_time.time();
+                self.profile.solve += counters.stages.solver_time.time();
+                self.profile.islands += counters.stages.island_construction_time.time();
                 mark = std::time::Instant::now();
             }
             for &(handle, com, rotation, max_speed, max_spin) in start.iter() {
@@ -1103,6 +1148,10 @@ impl World {
             .for_each(|c| c.loads.clear());
         if profiling {
             self.profile.ticks += 1;
+            if *PROFILE_CONTACT_GRAPH && self.profile.ticks.is_multiple_of(5) {
+                let (pairs, largest) = self.contact_graph_summary();
+                eprintln!("CONTACT crafts={} pairs={pairs} largest_group={largest}", self.crafts.len());
+            }
             if self.profile.ticks.is_multiple_of(100) {
                 let p = &self.profile;
                 let per = |d: std::time::Duration| d.as_secs_f64() * 1000.0 / p.ticks as f64;
@@ -1114,7 +1163,7 @@ impl World {
                     calm = calm.min(body.activation().time_since_can_sleep);
                 }
                 eprintln!(
-                    "NATIVE wakes={} bodies={} colliders={} contact_awake={} free_one={} free_four={} contact_steps={} fastest={:.4} m/s least_calm_s={:.2} flight={:.3} ms forces={:.3} ms pipeline={:.3} ms caps={:.3} ms per tick",
+                    "NATIVE wakes={} bodies={} colliders={} contact_awake={} free_one={} free_four={} contact_steps={} fastest={:.4} m/s least_calm_s={:.2} flight={:.3} ms forces={:.3} ms pipeline={:.3} ms (broad={:.3}, narrow={:.3}, solve={:.3}, islands={:.3}) caps={:.3} ms per tick",
                     self.profile.wakes,
                     self.crafts.len(),
                     self.colliders.len(),
@@ -1127,6 +1176,10 @@ impl World {
                     per(p.flight),
                     per(p.forces),
                     per(p.pipeline),
+                    per(p.broad),
+                    per(p.narrow),
+                    per(p.solve),
+                    per(p.islands),
                     per(p.rest)
                 );
                 self.profile = Profile {
