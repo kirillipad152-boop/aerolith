@@ -1,0 +1,265 @@
+name: Verify Aerolith 0.4.28 portable release
+
+on:
+  push:
+    branches: ['release-check/aerolith-0.4.28']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aerolith-stable-0.4.28-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  AEROLITH_VERSION: '0.4.28'
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: '1.95.0'
+  AEROLITH_THREADS: '2'
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/release-check/aerolith-0.4.28'
+    name: Build and GameTest (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+            java_arch: x64
+            runner_arch: X64
+          - target: macos-aarch64
+            runner: macos-15
+            java_arch: aarch64
+            runner_arch: ARM64
+          - target: macos-x86_64
+            runner: macos-15-intel
+            java_arch: x64
+            runner_arch: X64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          architecture: ${{ matrix.java_arch }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify native runner and install Rust
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.runner_arch }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustc --version --verbose
+          java -XshowSettings:properties -version 2>&1 | grep -E 'java.version =|os.arch =|os.name ='
+      - name: Install Linux-to-Windows cross-build tools
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install ziglang==0.17.1
+          rustup target add x86_64-pc-windows-gnu
+      - name: Build, run JVM checks and start a Minecraft GameTest server
+        shell: bash
+        run: |
+          set -euo pipefail
+          native_target="$(rustc --version --verbose | sed -n 's/^host: //p')"
+          test -n "$native_target"
+          cargo test --manifest-path native/Cargo.toml --release --locked \
+            --target "$native_target" --target-dir build/cargo -- --test-threads=1
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            bash ./gradlew --no-daemon --max-workers=2 -PwindowsNatives build runGameTestServer
+          else
+            # The Bash 3.2 installed by macOS treats an empty array as unset in nounset mode.
+            bash ./gradlew --no-daemon --max-workers=2 build runGameTestServer
+          fi
+      - name: Bundle verified intermediate inputs
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          JAR="build/libs/aerolith-$AEROLITH_VERSION.jar"
+          mkdir -p ci-input
+          cp run/gameTestServer/aerolith-gametest.xml ci-input/gametest.xml
+          cp "$JAR" ci-input/built.jar
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            mkdir -p ci-input/smoke/dev/aerolith
+            cp build/classes/java/test/dev/aerolith/NativeSmoke.class ci-input/smoke/dev/aerolith/
+            unzip -t "$JAR" natives/linux-x86_64/libaerolith_physics.so natives/windows-x86_64/aerolith_physics.dll
+          else
+            entry="natives/$TARGET/libaerolith_physics.dylib"
+            unzip -p "$JAR" "$entry" > verify.dylib
+            expected=x86_64
+            if [[ "$TARGET" == macos-aarch64 ]]; then expected=arm64; fi
+            test "$(lipo -archs verify.dylib)" = "$expected"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-input-${{ matrix.target }}
+          path: ci-input
+          if-no-files-found: error
+          retention-days: 2
+
+  assemble:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: build-input-*
+          path: inputs
+      - name: Assemble portable JAR and verify entries and version
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from hashlib import sha256
+          from os import environ
+          from pathlib import Path
+          import re
+          from shutil import copytree
+          from zipfile import ZIP_DEFLATED, ZipFile
+
+          version = environ["AEROLITH_VERSION"]
+          paths = {arch: Path("inputs", "build-input-" + arch) for arch in (
+              "linux-x86_64", "macos-aarch64", "macos-x86_64")}
+          binaries = {
+              "natives/linux-x86_64/libaerolith_physics.so",
+              "natives/windows-x86_64/aerolith_physics.dll",
+              "natives/macos-aarch64/libaerolith_physics.dylib",
+              "natives/macos-x86_64/libaerolith_physics.dylib",
+          }
+          output = Path("candidate")
+          output.mkdir()
+          target = output / f"aerolith-{version}-mc26.3.jar"
+          linux = paths["linux-x86_64"]
+          with ZipFile(linux / "built.jar") as base, ZipFile(target, "w", ZIP_DEFLATED) as result:
+              for entry in base.infolist():
+                  result.writestr(entry, base.read(entry))
+              for arch in ("macos-aarch64", "macos-x86_64"):
+                  name = f"natives/{arch}/libaerolith_physics.dylib"
+                  if name in base.namelist():
+                      raise SystemExit(f"Duplicate packaged native: {name}")
+                  with ZipFile(paths[arch] / "built.jar") as mac:
+                      result.writestr(name, mac.read(name))
+
+          with ZipFile(target) as jar:
+              assert jar.testzip() is None
+              assert len(jar.namelist()) == len(set(jar.namelist()))
+              assert all(jar.getinfo(p).file_size > 0 for p in binaries)
+              metadata = jar.read("META-INF/neoforge.mods.toml").decode()
+              assert re.search(r"(?m)^\s*version\s*=\s*[\x22\x27]" +
+                               re.escape(version) + r"[\x22\x27]\s*$", metadata), metadata
+
+          digest = sha256(target.read_bytes()).hexdigest()
+          (output / (target.name + ".sha256")).write_text(f"{digest}  {target.name}\n")
+          (output / "source-commit.txt").write_text(environ["GITHUB_SHA"] + "\n")
+          for arch, source in paths.items():
+              (output / f"gametest-{arch}.xml").write_bytes((source / "gametest.xml").read_bytes())
+          copytree(linux / "smoke", output / "smoke")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: internal-portable-candidate
+          path: candidate
+          if-no-files-found: error
+          retention-days: 2
+
+  smoke:
+    needs: assemble
+    name: Exact packaged JAR (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+            java_arch: x64
+            runner_arch: X64
+          - target: windows-x86_64
+            runner: windows-2025
+            java_arch: x64
+            runner_arch: X64
+          - target: macos-aarch64
+            runner: macos-15
+            java_arch: aarch64
+            runner_arch: ARM64
+          - target: macos-x86_64
+            runner: macos-15-intel
+            java_arch: x64
+            runner_arch: X64
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          architecture: ${{ matrix.java_arch }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: internal-portable-candidate
+          path: candidate
+      - name: Check SHA-256 and exercise exact JAR JNI on Linux and macOS
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.runner_arch }}
+        run: |
+          set -euo pipefail
+          cd candidate
+          test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
+          test "$(cat source-commit.txt)" = "$GITHUB_SHA"
+          jar="aerolith-$AEROLITH_VERSION-mc26.3.jar"
+          shasum -a 256 -c "$jar.sha256"
+          java -Xcheck:jni --enable-native-access=ALL-UNNAMED -cp "smoke:$jar" dev.aerolith.NativeSmoke
+      - name: Check SHA-256 and exercise exact JAR JNI on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-Location candidate
+          if ($env:RUNNER_ARCH -ne 'X64') { throw 'Expected an x64 Windows runner' }
+          if ((Get-Content source-commit.txt) -ne $env:GITHUB_SHA) { throw 'Wrong source commit' }
+          $jar = "aerolith-${env:AEROLITH_VERSION}-mc26.3.jar"
+          $expected = ((Get-Content "$jar.sha256") -split "\s+")[0]
+          if ((Get-FileHash $jar -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'SHA-256 mismatch' }
+          java -Xcheck:jni --enable-native-access=ALL-UNNAMED -cp "smoke;$jar" dev.aerolith.NativeSmoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  verified:
+    needs: [assemble, smoke]
+    name: Upload fully verified portable JAR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: internal-portable-candidate
+          path: candidate
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aerolith-0.4.28-verified-portable-mc26.3
+          path: |
+            candidate/*.jar
+            candidate/*.sha256
+            candidate/source-commit.txt
+            candidate/gametest-*.xml
+          if-no-files-found: error
+          retention-days: 14
