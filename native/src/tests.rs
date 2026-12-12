@@ -1962,7 +1962,9 @@ const GOLD: f64 = 19_300.;
 fn must_settle(name: &str, w: &mut World, ticks: usize, calm: usize, depth: f64) {
     let mut last: HashMap<i64, Vec3> = HashMap::new();
     for tick in 0..ticks {
-        w.advance(ZERO).unwrap();
+        // A wall-clock deadline is intentionally nondeterministic on busy hosts. These are trajectory
+        // thresholds, not performance thresholds; the expired-budget/CCD regression covers the deadline.
+        w.advance_sampled(ZERO, &[], 0.).unwrap();
         let (bodies, ground) = overlaps(w);
         assert!(
             bodies < depth && ground < depth,
