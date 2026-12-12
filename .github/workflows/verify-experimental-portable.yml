@@ -75,10 +75,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          args=()
-          if [[ "$RUNNER_OS" == Linux ]]; then args+=(-PwindowsNatives); fi
-          cargo test --manifest-path native/Cargo.toml --release --locked -- --test-threads=1
-          bash ./gradlew --no-daemon --max-workers=2 "${args[@]}" build runGameTestServer
+          native_target="$(rustc --version --verbose | sed -n 's/^host: //p')"
+          test -n "$native_target"
+          cargo test --manifest-path native/Cargo.toml --release --locked \
+            --target "$native_target" --target-dir build/cargo -- --test-threads=1
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            bash ./gradlew --no-daemon --max-workers=2 -PwindowsNatives build runGameTestServer
+          else
+            # The Bash 3.2 installed by macOS treats an empty array as unset in nounset mode.
+            bash ./gradlew --no-daemon --max-workers=2 build runGameTestServer
+          fi
       - name: Bundle verified intermediate inputs
         shell: bash
         env:
