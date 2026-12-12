@@ -1,0 +1,46 @@
+name: Publish Aerolith experimental.2
+on:
+  push:
+    branches: ['release-build/aerolith-0.4.28-experimental.2']
+    paths: ['.github/workflows/publish-aerolith-experimental.2.yml']
+
+permissions: {}
+concurrency: aerolith-publish-experimental-2
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Publish the already verified portable JAR as a prerelease
+        env:
+          GH_REPO: kirillipad152-boop/aerolith
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh run view 49013558849 --json headSha,status,conclusion \
+            | jq -e --arg sha '1ab9ef195cf005b3396855ce1e40b24f4a6c8b1f' '.headSha == $sha and .status == "completed" and .conclusion == "success"'
+          gh run download 49013558849 --name aerolith-verified-portable-mc26.3 --dir payload
+          cd payload
+          test "$(cat source-commit.txt)" = '1ab9ef195cf005b3396855ce1e40b24f4a6c8b1f'
+          printf '%s  %s\n' '98d679f7fd1ca827b5116c69d5bb1768643d27e99cc043123bcf7952b0a472c3' 'aerolith-0.4.28-experimental.2-mc26.3.jar' > 'aerolith-0.4.28-experimental.2-mc26.3.jar.sha256'
+          sha256sum -c 'aerolith-0.4.28-experimental.2-mc26.3.jar.sha256'
+          unzip -t 'aerolith-0.4.28-experimental.2-mc26.3.jar' natives/linux-x86_64/libaerolith_physics.so natives/windows-x86_64/aerolith_physics.dll natives/macos-aarch64/libaerolith_physics.dylib natives/macos-x86_64/libaerolith_physics.dylib
+          cat > notes.md <<'EOF'
+          **Experimental prerelease** for Minecraft 26.3 / NeoForge 26.3.0.118 or newer, with Java 25. Back up your world before switching from the stable build.
+
+          - **Staging:** split a craft while preserving the motion of both pieces, inventories, and per-block added mass.
+          - **Docking:** join and release two simulated craft without teleporting them. Docking links are not persisted across reloads.
+          - **Flight telemetry:** read attitude, motion, wind, and an estimated g-load with timestamps to detect stale data.
+          - **Return to blocks:** restore a parked, aligned craft without overwriting existing blocks, preserving inventories. Available through the API and `/aerolith dephysicalize`.
+          - Keeps the earlier collision and gas optimizations. Skips unnecessary water-tile searches in some dry scenes without changing the existing intersection test. A dense 2,048-craft scene is not guaranteed to sustain 20 physics steps per second on low-end hardware.
+
+          One JAR includes Linux and Windows x86-64, Mac Apple Silicon, and Mac Intel. All 105 Minecraft GameTests passed independently on Linux and both Mac architectures. The exact combined JAR passed the JNI physics check on all four targets, including Windows. The end-to-end craft lifecycle also passed on a standalone NeoForge dedicated server; Juno itself was not tested.
+
+          [Build and test results](https://github.com/kirillipad152-boop/aerolith/actions/runs/49013558849) · [Integration guide](https://github.com/kirillipad152-boop/aerolith/blob/1ab9ef195cf005b3396855ce1e40b24f4a6c8b1f/docs/juno-craft-integration.md)
+          EOF
+          gh release create 'v0.4.28-experimental.2-mc26.3' 'aerolith-0.4.28-experimental.2-mc26.3.jar' 'aerolith-0.4.28-experimental.2-mc26.3.jar.sha256' --target '1ab9ef195cf005b3396855ce1e40b24f4a6c8b1f' --prerelease --latest=false --title 'Aerolith 0.4.28-experimental.2 for Minecraft 26.3' --notes-file notes.md
