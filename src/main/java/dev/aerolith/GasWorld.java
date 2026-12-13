@@ -7,6 +7,7 @@ import dev.aerolith.api.GasSample;
 import dev.aerolith.gas.GasDomain;
 import dev.aerolith.gas.GasLayout;
 import net.minecraft.core.BlockPos;
+import net.minecraft.gametest.framework.GameTestServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -414,7 +415,8 @@ final class GasWorld {
         // Collect a finished step.
         Future<Result> running = group.running;
         if (running != null) {
-            if (!running.isDone()) return;
+            // GameTestServer skips the normal tick wait and can expire a sample before its worker runs.
+            if (!running.isDone() && !(level.getServer() instanceof GameTestServer)) return;
             group.running = null;
             try {
                 Result result = running.get();
