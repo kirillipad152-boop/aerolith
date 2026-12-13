@@ -60,8 +60,11 @@ public final class GasLayout {
      * the points sorted, so that the result does not depend on the order the nozzles asked in.
      */
     public static List<List<Integer>> cluster(List<double[]> points) {
+        return cluster(points, new ArrayList<>());
+    }
+
+    private static List<List<Integer>> cluster(List<double[]> points, List<Cluster> groups) {
         var result = new ArrayList<List<Integer>>();
-        var groups = new ArrayList<Cluster>();
         // Most small craft have only a handful of nozzles, so avoid building a
         // spatial index until scanning past groups would be more expensive.
         var buckets = points.size() >= 64 ? new HashMap<Bucket, ArrayList<BucketGroup>>() : null;
@@ -135,20 +138,14 @@ public final class GasLayout {
      * grouping is unchanged. The merge is transitive, within a bounded footprint.
      */
     public static List<List<Integer>> clusterPads(List<double[]> points, IntPredicate onPad) {
-        var basic = cluster(points);
+        var components = new ArrayList<Cluster>();
+        var basic = cluster(points, components);
         if (basic.size() < 2) return basic;
         int n = basic.size();
-        var components = new Cluster[n];
         int[] parents = new int[n], groupAt = new int[points.size()];
         for (int i = 0; i < n; i++) {
             parents[i] = i;
-            List<Integer> members = basic.get(i);
-            Cluster component = new Cluster(i, points.get(members.getFirst()));
-            for (int j : members) {
-                groupAt[j] = i;
-                component.add(j, points.get(j));
-            }
-            components[i] = component;
+            for (int j : basic.get(i)) groupAt[j] = i;
         }
         // Each earlier outlet is examined in at most one neighboring bucket for a
         // given later one. A 32-block bucket is larger than the maximum pad link.
@@ -169,7 +166,7 @@ public final class GasLayout {
                 for (var entry : neighbor) {
                     int b = find(parents, entry.origin);
                     if (a == b) continue;
-                    Cluster ca = components[a], cb = components[b];
+                    Cluster ca = components.get(a), cb = components.get(b);
                     if (!fitsPad(ca, cb)) continue;
                     for (int j : entry.members) {
                         double[] q = points.get(j);
@@ -178,8 +175,8 @@ public final class GasLayout {
                         if (!onPad(i, onPad, padStatus)) break;
                         if (!onPad(j, onPad, padStatus)) continue;
                         int first = Math.min(a, b), second = Math.max(a, b);
-                        var keep = components[first];
-                        var other = components[second];
+                        var keep = components.get(first);
+                        var other = components.get(second);
                         for (int k = 0; k < 3; k++) {
                             keep.min[k] = Math.min(keep.min[k], other.min[k]);
                             keep.max[k] = Math.max(keep.max[k], other.max[k]);
@@ -205,17 +202,15 @@ public final class GasLayout {
             home.members.add(i);
         }
         if (!merged) return basic;
-        var result = new ArrayList<List<Integer>>();
-        var outputs = new HashMap<Integer, List<Integer>>();
+        // Refill the original lists in outlet order, even when a late bridge joined earlier groups.
+        for (var members : basic) members.clear();
+        basic.clear();
         for (int i = 0; i < points.size(); i++) {
-            int root = find(parents, groupAt[i]);
-            outputs.computeIfAbsent(root, unused -> {
-                var out = new ArrayList<Integer>();
-                result.add(out);
-                return out;
-            }).add(i);
+            var members = components.get(find(parents, groupAt[i])).members;
+            if (members.isEmpty()) basic.add(members);
+            members.add(i);
         }
-        return result;
+        return basic;
     }
 
     private record PadBucketGroup(int origin, ArrayList<Integer> members) {}
@@ -497,11 +492,21 @@ public final class GasLayout {
     /** Follow face-connected open cells in a small cross-section of a straight channel. */
     private static int probeArm(BlockProbe probe, int ox, int oy, int oz, int armAxis, int sign, int crossAxis,
                                 int upstream, int maxReach) {
+        // A clear centre line proves full reach. At an obstruction, restart the flood at the
+        // origin: a connected detour can begin several slices before the obstruction.
+        int straight = 0;
+        for (; straight < maxReach; straight++) {
+            int along = straight * sign;
+            if (probe.isSolid(ox + (armAxis == 0 ? along : 0), oy + (armAxis == 1 ? along : 0),
+                    oz + (armAxis == 2 ? along : 0))) break;
+        }
+        if (straight == maxReach || straight == 0) return straight;
+
         final int width = 5, all = (1 << 15) - 1;
         final int left = (1 << 0) | (1 << 5) | (1 << 10);
         final int right = left << 4;
         int from = 1 << 2;  // centre at impact level
-        for (int d = 0; d <= maxReach; d++) {
+        for (int d = 0; d < maxReach; d++) {
             int open = 0;
             for (int row = 0; row < 3; row++) for (int column = 0; column < width; column++) {
                 int c = column - 2, h = row * upstream, along = d * sign;

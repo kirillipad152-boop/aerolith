@@ -17,6 +17,7 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
@@ -30,6 +31,45 @@ final class CraftTransferGameTests {
         }
 
         @Override public boolean isAlwaysTicking() { return true; }
+    }
+
+    @SuppressWarnings("removal")
+    static void relocatesWithRedstoneAndRider(GameTestHelper test) {
+        var level = test.getLevel();
+        Vec3 start = test.absoluteVec(new Vec3(3.5, 6.5, 3.5));
+        Vec3 exit = start.add(5, 0, 0);
+        var handle = AerolithApi.createFromBlocks(level, Map.of(
+                BlockPos.ZERO, Blocks.REDSTONE_LAMP.defaultBlockState().setValue(BlockStateProperties.LIT, true)),
+                start, null).orElseThrow();
+        var craft = handle.entity();
+        var plot = craft.plotOrigin();
+        craft.plotLevel().scheduleTick(plot, Blocks.REDSTONE_LAMP, 4);
+        var seat = new TestSeat(level);
+        seat.setPos(start);
+        var player = test.makeMockServerPlayerInLevel();
+        test.assertTrue(level.addFreshEntity(seat) && seat.startRiding(craft, true, false)
+                && player.startRiding(seat, true, false), "Could not seat the player");
+        WorldPhysics.of(level).finishPoseBeforeHullEdit();
+        handle.setLinearVelocity(new Vec3(4, 0, 0));
+        var turn = new Quaternionf().rotateY((float) (-Math.PI / 2));
+        test.setBlock(8, 6, 3, Blocks.STONE);
+        test.assertTrue(!AerolithApi.relocateCraft(handle, exit, turn) && craft.position().equals(start),
+                "Moved into an obstructed exit");
+        test.setBlock(8, 6, 3, Blocks.AIR);
+        test.assertTrue(AerolithApi.relocateCraft(handle, exit, turn) && handle.isSimulated()
+                && handle.orientation().equals(turn, 1e-5f) && handle.linearVelocity().distanceTo(new Vec3(0, 0, 4)) < 1e-5,
+                "Relocation lost the native velocity or orientation");
+        test.assertTrue(player.getRootVehicle() == craft && player.position().distanceTo(exit) < 4
+                && Plots.craftAt(plot) == craft, "Relocation lost the seat or plot");
+        test.startSequence().thenIdle(6).thenExecute(() -> {
+            test.assertTrue(craft.getZ() > exit.z && Math.abs(craft.getX() - exit.x) < 0.1
+                    && !handle.getBlockState(BlockPos.ZERO).getValue(BlockStateProperties.LIT),
+                    "The native body snapped back or the scheduled redstone tick was lost");
+            player.stopRiding();
+            level.getServer().getPlayerList().remove(player);
+            seat.discard();
+            craft.discard();
+        }).thenSucceed();
     }
 
     @SuppressWarnings("removal")

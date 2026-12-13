@@ -77,6 +77,9 @@ public final class CraftEntity extends Entity {
             SynchedEntityData.defineId(CraftEntity.class, EntityDataSerializers.VECTOR3);
     private static final EntityDataAccessor<Vector3fc> DECK_SPIN =
             SynchedEntityData.defineId(CraftEntity.class, EntityDataSerializers.VECTOR3);
+    private static final EntityDataAccessor<Integer> RELOCATION =
+            SynchedEntityData.defineId(CraftEntity.class, EntityDataSerializers.INT);
+    private int seenRelocation;
     /** Set by the client to drop the copy of a craft's plot chunks when the craft goes away. */
     static volatile Consumer<CraftEntity> clientRelease = craft -> {};
     /** The client's view of a craft's plot blocks, for fluid flow; the server uses the plot level itself. */
@@ -764,6 +767,7 @@ public final class CraftEntity extends Entity {
         builder.define(FAST_VACUUM_DECK, false);
         builder.define(DECK_STEP, new Vector3f());
         builder.define(DECK_SPIN, new Vector3f());
+        builder.define(RELOCATION, 0);
     }
 
     @Override
@@ -797,6 +801,14 @@ public final class CraftEntity extends Entity {
         } else if (!viewRotation.equals(target, 1.0e-6f)) {
             viewRotation.slerp(target, 0.5f);
             reapplyPosition();
+        }
+        if (seenRelocation != entityData.get(RELOCATION)) {
+            // A portal is a discontinuity even when both ends are within vanilla interpolation range.
+            seenRelocation = entityData.get(RELOCATION);
+            previousRotation.set(viewRotation.set(target));
+            reapplyPosition();
+            setOldPosAndRot();
+            return;
         }
         HullCollisions.onPoseChanged(this, prior, previousRotation);
     }
@@ -911,6 +923,11 @@ public final class CraftEntity extends Entity {
         flightSpeedLimit = speedLimit;
         setPos(state[0], state[1], state[2]);
         setOldPosAndRot();
+    }
+
+    void syncRelocation() {
+        entityData.set(RELOCATION, entityData.get(RELOCATION) + 1);
+        needsSync = true;
     }
 
     void moveQueuedPushes(Vec3 from, Vec3 to, Quaternionf rotation) {

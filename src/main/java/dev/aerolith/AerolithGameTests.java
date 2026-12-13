@@ -654,6 +654,32 @@ public final class AerolithGameTests {
                 .thenExecute(() -> craft.discard()).thenSucceed();
     }
 
+    static void relocateHeldBlock(GameTestHelper test) {
+        floor(test);
+        var player = editor(test.getLevel());
+        player.setGameMode(GameType.CREATIVE);
+        var cell = new BlockPos(5, 2, 5);
+        test.setBlock(cell, Blocks.IRON_BLOCK);
+        var craft = assembleWithTool(test, player, cell, cell);
+        var physics = WorldPhysics.of(test.getLevel());
+        physics.finishPoseBeforeHullEdit();
+        player.setItemInHand(InteractionHand.MAIN_HAND, new ItemStack(Aerolith.TOW_STAFF.get()));
+        player.setPos(craft.position().add(0, .65 - player.getEyeHeight(), -3));
+        player.setYRot(0);
+        player.setXRot(12);
+        physics.staffInput(player, TowStaffInput.TOGGLE);
+        test.assertTrue(craft.staffHolder() == player.getId(), "Cannot grab single block");
+        var target = craft.position().add(0, 0, 3);
+        test.setBlock(5, 2, 8, Blocks.STONE);
+        test.assertTrue(!CraftTransfer.relocate(craft, target, new org.joml.Quaternionf())
+                && craft.staffHolder() == player.getId(), "Blocked transfer released grip");
+        test.setBlock(5, 2, 8, Blocks.AIR);
+        test.assertTrue(CraftTransfer.relocate(craft, target, new org.joml.Quaternionf())
+                && craft.staffHolder() < 0 && craft.position().distanceTo(target) < .001, "Held block did not pass");
+        craft.discard();
+        test.succeed();
+    }
+
     public static void towStaffMovesACraftOnlyWhileHeldInCreative(GameTestHelper test) {
         floor(test);
         var player = editor(test.getLevel());

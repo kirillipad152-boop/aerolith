@@ -184,6 +184,16 @@ public final class AerolithApi {
                 Objects.requireNonNull(orientation, "orientation"), Objects.requireNonNull(angularVelocity, "angularVelocity")));
     }
 
+    /**
+     * Moves a free, simulated craft and its mount tree within the same level. Call from a post-step listener,
+     * before another step is in flight. The new origin corresponds to {@link CraftHandle#position()}; the
+     * world-space rotation delta turns the hull and both velocities. Requires a clear, loaded arrival site.
+     * The old tow grip is released on success only. Returns false without moving if the craft or destination is unavailable.
+     */
+    public static boolean relocateCraft(CraftHandle craft, Vec3 origin, Quaternionf turn) {
+        return dev.aerolith.CraftTransfer.relocate(craft.entity(), origin, turn);
+    }
+
     /** Sets fixed dimension wind in m/s and switches off automatic weather wind. */
     public static void setWind(ServerLevel level, Vec3 windMetersPerSecond) {
         Objects.requireNonNull(level, "level");

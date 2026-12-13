@@ -34,12 +34,25 @@ class GasGroupingTest {
         var groups = GasLayout.clusterPads(points, i -> true);
         assertEquals(1, groups.size());
         assertEquals(10, groups.getFirst().size());
-        var plan = GasLayout.planVolume(points, 0, -1, 0, (x, y, z) -> y <= 70);
+        int[] probes = {0};
+        var plan = GasLayout.planVolume(points, 0, -1, 0, (x, y, z) -> {
+            probes[0]++;
+            return y <= 70;
+        });
         assertTrue(plan.pad());
+        assertEquals(new GasLayout.Box(-29, 68, -20, 30, 80, 21), plan.bounds());
+        assertTrue(probes[0] < 200, "clear pad arms need only centre-line probes: " + probes[0]);
         for (var p : points) assertTrue(plan.boxes().stream().anyMatch(b -> b.contains(
                 (int) Math.floor(p[0]), (int) Math.floor(p[1]), (int) Math.floor(p[2]))));
         assertTrue(plan.bounds().cells() <= GasLayout.MAX_CELLS);
         assertEquals(GasLayout.cluster(points), GasLayout.clusterPads(points, i -> false));
+    }
+
+    @Test
+    void padMergesPreserveInterleavedGroupAndOutletOrder() {
+        var points = List.of(new double[]{0,75,0}, new double[]{-28,75,0}, new double[]{60,75,0},
+                new double[]{-14,75,0}, new double[]{61,75,0}, new double[]{1,75,0}, new double[]{44,75,0});
+        assertEquals(List.of(List.of(0,1,3,5), List.of(2,4,6)), GasLayout.clusterPads(points, i -> true));
     }
 
     @Test
@@ -207,6 +220,15 @@ class GasGroupingTest {
         assertTrue(plan.boxes().stream().anyMatch(b -> b.contains(25, 64, 0)));
         assertTrue(plan.boxes().stream().noneMatch(b -> b.contains(-10, 64, 0)));
         assertTrue(plan.bounds().cells() <= GasLayout.MAX_CELLS);
+    }
+
+    @Test
+    void connectedDetourBeforeACentreObstructionKeepsTheArmOpen() {
+        GasLayout.BlockProbe probe = (x, y, z) -> y <= 63 || y <= 73
+                && !(Math.abs(x) <= 1 && Math.abs(z) <= 1)
+                && !(x >= 2 && y == 64 && (x != 5 && z == 0 || x >= 4 && x <= 6 && z == 1));
+        var plan = GasLayout.planVolume(List.of(new double[]{0.5, 76.5, 0.5}), 0, -1, 0, probe);
+        assertTrue(plan.boxes().stream().anyMatch(b -> b.contains(25, 64, 0)));
     }
 
     @Test

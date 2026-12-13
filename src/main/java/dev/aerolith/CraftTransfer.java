@@ -23,7 +23,7 @@ import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
 import org.joml.Quaternionf;
 
-/** Dimension handoff for a live plot and its existing mount tree. */
+/** Relocation of a live plot and its existing mount tree. */
 public final class CraftTransfer {
     private static final ScopedValue<Boolean> ACTIVE = ScopedValue.newInstance();
     private static final ScopedValue<CraftEntity> KEEP_PLOT = ScopedValue.newInstance();
@@ -33,6 +33,48 @@ public final class CraftTransfer {
     private record PlayerMove(ServerPlayer player, TeleportTransition transition, Set<UUID> reservations) {}
 
     private CraftTransfer() {}
+
+    public static boolean relocate(CraftEntity craft, Vec3 origin, Quaternionf turn) {
+        if (!(craft.level() instanceof ServerLevel level) || !level.getServer().isSameThread() || ACTIVE.isBound()
+                || !canRelocate(craft) || CraftDocking.isDocked(craft) || !validPosition(level, origin)
+                || !Float.isFinite(turn.lengthSquared()) || turn.lengthSquared() < 1e-12f) return false;
+        WorldPhysics physics = WorldPhysics.of(level);
+        if (!physics.betweenSteps() || !physics.isSimulated(craft)) return false;
+        Quaternionf delta = new Quaternionf(turn).normalize();
+        Quaternionf rotation = new Quaternionf(delta).mul(craft.orientation(1)).normalize();
+        var target = new HullCollisions.Pose(origin, rotation);
+        var bounds = target.worldBounds(craft.hull().localBounds).deflate(1e-5);
+        if (!level.getWorldBorder().isWithinBounds(bounds)
+                || !level.hasChunksAt(BlockPos.containing(bounds.getMinPosition()), BlockPos.containing(bounds.getMaxPosition()))) {
+            return false;
+        }
+        for (var box : craft.hull().bodyBoxes) {
+            var inside = target.worldBounds(box).deflate(1e-5);
+            if (!level.noBlockCollision(craft, inside) || HullCollisions.overlapsCraft(level, inside, craft)) return false;
+        }
+
+        // Include impulses already applied by other post-step listeners. Never sweep the space between portals.
+        double[] nativeState = physics.stagingState(craft);
+        if (nativeState == null) return false;
+        Vec3 linear = Hull.rotate(delta, new Vec3(nativeState[7], nativeState[8], nativeState[9]));
+        Vec3 angular = Hull.rotate(delta, new Vec3(nativeState[10], nativeState[11], nativeState[12]));
+        double[] state = {origin.x, origin.y, origin.z, rotation.x, rotation.y, rotation.z, rotation.w,
+                linear.x, linear.y, linear.z, angular.x, angular.y, angular.z};
+        craft.moveQueuedPushes(craft.position(), origin, delta);
+        craft.setTransferPose(state, craft.flightSpeedLimit());
+        physics.rebuild(craft);
+        craft.syncRelocation();
+        for (Entity rider : craft.getIndirectPassengers()) {
+            rider.getVehicle().positionRider(rider);
+            rider.setOldPosAndRot();
+            rider.needsSync = true;
+            if (rider instanceof ServerPlayer player) {
+                player.connection.resetPosition();
+                level.getChunkSource().move(player);
+            }
+        }
+        return true;
+    }
 
     static boolean move(CraftEntity craft, ServerLevel destination, Vec3 centerOfMass, Vec3 linearVelocity,
             Quaternionf orientation, Vec3 angularVelocity) {
@@ -143,8 +185,12 @@ public final class CraftTransfer {
     }
 
     private static boolean canMoveCraft(CraftEntity craft) {
+        return canRelocate(craft) && craft.staffHolder() == -1;
+    }
+
+    private static boolean canRelocate(CraftEntity craft) {
         return !craft.isRemoved() && craft.hull() != null && !craft.hullDirty() && !craft.anchored()
-                && !craft.isPassenger() && craft.staffHolder() == -1 && craft.plotId() >= 0
+                && !craft.isPassenger() && craft.plotId() >= 0
                 && Plots.craftAt(craft.plotOrigin()) == craft;
     }
 

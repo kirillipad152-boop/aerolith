@@ -335,6 +335,10 @@ public final class WorldPhysics {
         body.invalidPoseThrough = stepSequence;
     }
 
+    boolean betweenSteps() {
+        return flight == null && landed == null;
+    }
+
     /** Native pose and velocity with impulses issued since the last visible pose included. */
     double[] stagingState(CraftEntity craft) {
         Body body = crafts.get(craft);
