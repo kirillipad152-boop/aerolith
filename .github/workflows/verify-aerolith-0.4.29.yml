@@ -1,26 +1,26 @@
-name: Verify Aerolith 0.4.28 portable release
+name: Verify Aerolith 0.4.29 portable release
 
 on:
   push:
-    branches: ['release-check/aerolith-0.4.28']
+    branches: ['release-check/aerolith-0.4.29']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: aerolith-stable-0.4.28-${{ github.ref }}
+  group: aerolith-stable-0.4.29-${{ github.ref }}
   cancel-in-progress: true
 
 env:
-  AEROLITH_VERSION: '0.4.28'
+  AEROLITH_VERSION: '0.4.29'
   CARGO_TERM_COLOR: always
   RUSTUP_TOOLCHAIN: '1.95.0'
   AEROLITH_THREADS: '2'
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/release-check/aerolith-0.4.28'
+    if: github.ref == 'refs/heads/release-check/aerolith-0.4.29'
     name: Build and GameTest (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
@@ -255,7 +255,7 @@ jobs:
           path: candidate
       - uses: actions/upload-artifact@v4
         with:
-          name: aerolith-0.4.28-verified-portable-mc26.3
+          name: aerolith-0.4.29-verified-portable-mc26.3
           path: |
             candidate/*.jar
             candidate/*.sha256
