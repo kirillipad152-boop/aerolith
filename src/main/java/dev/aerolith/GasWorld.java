@@ -314,8 +314,8 @@ final class GasWorld {
     }
 
     /**
-     * Sorts the active nozzles into groups: a nozzle joins the first group that has an outlet within {@link GasLayout#JOIN} and
-     * would not stretch it past {@link GasLayout#MAX_EXTENT} along any axis. A group is kept, with its gas, as long as most of its nozzles
+     * Sorts the active nozzles into groups. Ground-facing sources can join a wider pad field than
+     * free-air sources. A group is kept, with its gas, as long as most of its nozzles
      * are still together, so engines that start one after the other, or one that bursts, do not wipe the plume.
      */
     private void regroup(List<Member> active) {
@@ -324,7 +324,8 @@ final class GasWorld {
         var points = new ArrayList<double[]>(active.size());
         for (Member m : active) points.add(new double[]{m.start.x, m.start.y, m.start.z});
         var clusters = new ArrayList<List<Member>>();
-        for (var indices : GasLayout.cluster(points)) {
+        var terrain = terrainProbe(level);
+        for (var indices : GasLayout.clusterPads(points, i -> padSource(active.get(i), terrain))) {
             var members = new ArrayList<Member>(indices.size());
             for (int i : indices) members.add(active.get(i));
             clusters.add(members);
@@ -386,6 +387,19 @@ final class GasWorld {
             // owns the domain. The JNI cleaner will release it after completion.
         }
         groups = next;
+    }
+
+    private static boolean padSource(Member m, GasLayout.BlockProbe terrain) {
+        // Do not change how independent, free-air jets cluster. Use the same
+        // world-mask approximation used by the pad layout, without loading chunks.
+        if (m.axis.y > -0.85) return false;
+        for (int d = 1; d <= 20; d++) {
+            int x = (int) Math.floor(m.start.x + d * m.axis.x);
+            int y = (int) Math.floor(m.start.y + d * m.axis.y);
+            int z = (int) Math.floor(m.start.z + d * m.axis.z);
+            if (terrain.isSolid(x, y, z)) return true;
+        }
+        return false;
     }
 
     private static void release(Group group) {

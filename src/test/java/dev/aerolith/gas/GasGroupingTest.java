@@ -25,6 +25,46 @@ class GasGroupingTest {
     }
 
     @Test
+    void tenSeparatedPadSourcesShareOneBoundedVolume() {
+        var points = new ArrayList<double[]>();
+        for (int x = -22; x <= 22; x += 11) for (int z : new int[]{-6, 6}) {
+            points.add(new double[]{x + .5, 75.5, z + .5});
+        }
+        assertEquals(10, GasLayout.cluster(points).size(), "without pad links the old groups stay separate");
+        var groups = GasLayout.clusterPads(points, i -> true);
+        assertEquals(1, groups.size());
+        assertEquals(10, groups.getFirst().size());
+        var plan = GasLayout.planVolume(points, 0, -1, 0, (x, y, z) -> y <= 70);
+        assertTrue(plan.pad());
+        for (var p : points) assertTrue(plan.boxes().stream().anyMatch(b -> b.contains(
+                (int) Math.floor(p[0]), (int) Math.floor(p[1]), (int) Math.floor(p[2]))));
+        assertTrue(plan.bounds().cells() <= GasLayout.MAX_CELLS);
+        assertEquals(GasLayout.cluster(points), GasLayout.clusterPads(points, i -> false));
+    }
+
+    @Test
+    void nearPadComponentsMergeThroughABridgeButDoNotGrowWithoutBound() {
+        // The middle outlet at x=14 is visited last: both older components must be joined.
+        var bridge = List.of(new double[]{0,75,0}, new double[]{28,75,0}, new double[]{14,75,0});
+        assertEquals(List.of(List.of(0,1,2)), GasLayout.clusterPads(bridge, i -> true));
+        assertEquals(3, GasLayout.clusterPads(bridge, i -> i != 2).size());
+        var row = new ArrayList<double[]>();
+        for (int x = -55; x <= 55; x += 11) row.add(new double[]{x,75,0});
+        var groups = GasLayout.clusterPads(row, i -> true);
+        assertTrue(groups.size() > 1);
+        assertEquals(row.size(), groups.stream().mapToInt(List::size).sum());
+        for (var g : groups) assertTrue(row.get(g.getLast())[0] - row.get(g.getFirst())[0] <= 48);
+    }
+
+    @Test
+    void disconnectedStationsDoNotRequireTerrainQueries() {
+        var points = List.of(new double[]{0,75,0}, new double[]{80,75,0});
+        assertEquals(2, GasLayout.clusterPads(points, i -> {
+            throw new AssertionError("Isolated outlets must not query pad terrain");
+        }).size());
+    }
+
+    @Test
     void nozzlesFarApartGetTheirOwnGroups() {
         var points = new ArrayList<double[]>(grid(2, 3, 0, 70, 0));
         points.addAll(grid(2, 3, 200, 70, 0));

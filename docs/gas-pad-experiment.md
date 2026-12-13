@@ -31,6 +31,16 @@ combustion chemistry or the temperature of the blocks themselves.
   destruction still owns its material limits and permissions. Do not treat
   nearby cells, a gas temperature measurement, or an old load as a fresh impact.
 
+## Shared gas for large engine arrays
+
+Ordinary free-air grouping is unchanged. On a pad, nearby downward nozzles that
+have loaded terrain ahead can also connect their groups at up to 16 Minecraft
+blocks apart. Connections can link a row or grid into one simulation, including
+through a source that starts between two separate groups. The combined outlets
+must fit within a 48×8×48 block span and the existing grid size and CPU budgets;
+this does not turn the entire surrounding platform into simulated gas. Inside
+one field all sources feed the same gas solver and wall forces are counted once.
+
 Dedicated Regression GameTests:
 
 - `aerolith:gasresolvedtrenchpushesshelteredcontrolunaffected`: mock ServerPlayers

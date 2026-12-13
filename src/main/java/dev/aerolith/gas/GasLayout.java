@@ -3,6 +3,7 @@ package dev.aerolith.gas;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.function.IntPredicate;
 
 /**
  * How nozzles are shared out among gas domains and how big a domain is: the parts of the layout that do not need the
@@ -20,6 +21,9 @@ public final class GasLayout {
     /** The pad box: deep enough ahead for trenches/deflectors, wide across for lateral wall jets. */
     public static final int PAD_ALONG = 18, PAD_ACROSS = 44;
     private static final int BRANCH_PROBE = 28;
+    private static final double PAD_JOIN = 16;
+    private static final double PAD_SPAN = 48;
+    private static final double PAD_VERTICAL_SPAN = 8;
 
     private GasLayout() {}
 
@@ -123,6 +127,119 @@ public final class GasLayout {
             }
         }
         return result;
+    }
+
+    /**
+     * Merge nearby groups that can share a single pad field. Only actual downward,
+     * ground-proximate sources may bridge the wider distance; ordinary free-air
+     * grouping is unchanged. The merge is transitive, within a bounded footprint.
+     */
+    public static List<List<Integer>> clusterPads(List<double[]> points, IntPredicate onPad) {
+        var basic = cluster(points);
+        if (basic.size() < 2) return basic;
+        int n = basic.size();
+        var components = new Cluster[n];
+        int[] parents = new int[n], groupAt = new int[points.size()];
+        for (int i = 0; i < n; i++) {
+            parents[i] = i;
+            List<Integer> members = basic.get(i);
+            Cluster component = new Cluster(i, points.get(members.getFirst()));
+            for (int j : members) {
+                groupAt[j] = i;
+                component.add(j, points.get(j));
+            }
+            components[i] = component;
+        }
+        // Each earlier outlet is examined in at most one neighboring bucket for a
+        // given later one. A 32-block bucket is larger than the maximum pad link.
+        var buckets = new HashMap<Bucket, ArrayList<PadBucketGroup>>();
+        var probe = new Bucket(0, 0, 0);
+        // Do not probe terrain for isolated sources or already-shared compact groups.
+        byte[] padStatus = new byte[points.size()];
+        boolean merged = false;
+        for (int i = 0; i < points.size(); i++) {
+            double[] p = points.get(i);
+            if (!Double.isFinite(p[0]) || !Double.isFinite(p[1]) || !Double.isFinite(p[2])) continue;
+            Bucket index = new Bucket((long) Math.floor(p[0] / 32), (long) Math.floor(p[1] / 32), (long) Math.floor(p[2] / 32));
+            int a = find(parents, groupAt[i]);
+            for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) for (int dz = -1; dz <= 1; dz++) {
+                probe.set(index.x + dx, index.y + dy, index.z + dz);
+                var neighbor = buckets.get(probe);
+                if (neighbor == null) continue;
+                for (var entry : neighbor) {
+                    int b = find(parents, entry.origin);
+                    if (a == b) continue;
+                    Cluster ca = components[a], cb = components[b];
+                    if (!fitsPad(ca, cb)) continue;
+                    for (int j : entry.members) {
+                        double[] q = points.get(j);
+                        double x = p[0] - q[0], y = p[1] - q[1], z = p[2] - q[2];
+                        if (x*x + y*y + z*z > PAD_JOIN * PAD_JOIN) continue;
+                        if (!onPad(i, onPad, padStatus)) break;
+                        if (!onPad(j, onPad, padStatus)) continue;
+                        int first = Math.min(a, b), second = Math.max(a, b);
+                        var keep = components[first];
+                        var other = components[second];
+                        for (int k = 0; k < 3; k++) {
+                            keep.min[k] = Math.min(keep.min[k], other.min[k]);
+                            keep.max[k] = Math.max(keep.max[k], other.max[k]);
+                        }
+                        parents[second] = first;
+                        a = first;
+                        merged = true;
+                        break;
+                    }
+                }
+            }
+            int origin = groupAt[i];
+            var entries = buckets.computeIfAbsent(index, unused -> new ArrayList<>());
+            PadBucketGroup home = null;
+            for (var entry : entries) if (entry.origin == origin) {
+                home = entry;
+                break;
+            }
+            if (home == null) {
+                home = new PadBucketGroup(origin, new ArrayList<>());
+                entries.add(home);
+            }
+            home.members.add(i);
+        }
+        if (!merged) return basic;
+        var result = new ArrayList<List<Integer>>();
+        var outputs = new HashMap<Integer, List<Integer>>();
+        for (int i = 0; i < points.size(); i++) {
+            int root = find(parents, groupAt[i]);
+            outputs.computeIfAbsent(root, unused -> {
+                var out = new ArrayList<Integer>();
+                result.add(out);
+                return out;
+            }).add(i);
+        }
+        return result;
+    }
+
+    private record PadBucketGroup(int origin, ArrayList<Integer> members) {}
+
+    private static boolean onPad(int i, IntPredicate onPad, byte[] status) {
+        if (status[i] == 0) status[i] = (byte) (onPad.test(i) ? 1 : -1);
+        return status[i] > 0;
+    }
+
+    private static int find(int[] parents, int i) {
+        while (parents[i] != i) {
+            parents[i] = parents[parents[i]];
+            i = parents[i];
+        }
+        return i;
+    }
+
+    private static boolean fitsPad(Cluster a, Cluster b) {
+        for (int i = 0; i < 3; i++) {
+            if (Math.max(a.max[i], b.max[i]) - Math.min(a.min[i], b.min[i]) > (i == 1 ? PAD_VERTICAL_SPAN : PAD_SPAN)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean near(double[] a, double[] b) {
