@@ -11,10 +11,12 @@ import dev.aerolith.api.CraftHandle;
 import dev.aerolith.api.CraftHit;
 import dev.aerolith.api.DephysicalizeResult;
 import dev.aerolith.api.Docking;
+import dev.aerolith.api.MechanicalJoints;
 import dev.aerolith.api.ExhaustJet;
 import dev.aerolith.api.ExhaustSample;
 import dev.aerolith.api.GasSample;
 import dev.aerolith.api.GasStats;
+import dev.aerolith.api.PhysicsSteps;
 import dev.aerolith.api.FlightEnvironment;
 import dev.aerolith.api.FlightTelemetry;
 import dev.aerolith.api.WindSample;
@@ -38,6 +40,23 @@ public final class InternalApi {
 
     public static CraftHandle handle(CraftEntity craft) {
         return new Handle(craft);
+    }
+
+    @Nullable
+    public static dev.aerolith.api.CraftMass massSnapshot(CraftEntity craft) {
+        if (craft == null || !(craft.level() instanceof ServerLevel level)) return null;
+        if (!level.getServer().isSameThread()) throw new IllegalStateException("Mass readout requires the server thread");
+        if (craft.isRemoved() || craft.hull() == null) return null;
+        return WorldPhysics.of(level).massSnapshot(craft);
+    }
+
+    @Nullable public static PhysicsSteps.Accepted latestAcceptedStep(ServerLevel level) {
+        return WorldPhysics.latestAcceptedStep(level);
+    }
+
+    public static PhysicsSteps.Subscription listenBeforeStep(ServerLevel level,
+            PhysicsSteps.Listener listener) {
+        return WorldPhysics.listenBeforeStep(level, listener);
     }
 
     public static List<CraftHandle> crafts(ServerLevel level) {
@@ -135,6 +154,19 @@ public final class InternalApi {
         return WorldPhysics.of(level).tryDock(first.entity(), firstPort, second.entity(), secondPort, limits);
     }
 
+    public static MechanicalJoints.Result tryAttachJoint(ServerLevel level, CraftHandle first, Vec3 firstAnchor,
+            CraftHandle second, Vec3 secondAnchor, Vec3 unitAxis, MechanicalJoints.Spec spec) {
+        if (!level.getServer().isSameThread()) throw new IllegalStateException("Mechanical joints require the server thread");
+        return WorldPhysics.of(level).tryAttachJoint(first.entity(), firstAnchor, second.entity(), secondAnchor, unitAxis, spec);
+    }
+
+    public static boolean isMechanicallyLinked(CraftHandle craft) {
+        var entity = craft.entity();
+        if (!(entity.level() instanceof ServerLevel level)) return false;
+        if (!level.getServer().isSameThread()) throw new IllegalStateException("Mechanical joints require the server thread");
+        return CraftDocking.isLinked(entity);
+    }
+
     public static boolean isDocked(CraftHandle craft) {
         CraftEntity entity = craft.entity();
         if (!(entity.level() instanceof ServerLevel level)) return false;
@@ -165,6 +197,11 @@ public final class InternalApi {
     public static boolean isWeatherWindEnabled(ServerLevel level) {
         return WorldPhysics.of(level).weatherWindEnabled();
     }
+
+    public static void setLocalWindEnabled(ServerLevel level, boolean enabled) { WorldPhysics.of(level).localWindEnabled(enabled); }
+    public static boolean isLocalWindEnabled(ServerLevel level) { return WorldPhysics.of(level).localWindEnabled(); }
+    public static void setSupportedWindSleep(ServerLevel level, boolean enabled) { WorldPhysics.of(level).supportedWindSleep(enabled); }
+    public static boolean isSupportedWindSleep(ServerLevel level) { return WorldPhysics.of(level).supportedWindSleep(); }
 
     public static WindSample sampleWind(ServerLevel level, Vec3 worldPosition) {
         return WorldPhysics.of(level).sampleWind(worldPosition);
@@ -367,9 +404,8 @@ public final class InternalApi {
         }
 
         @Override public boolean queueLoad(Vec3 impulse, Vec3 worldPoint) {
-            if (!(entity.level() instanceof ServerLevel)) return false;
-            entity.queuePush(worldPoint, impulse);
-            return true;
+            return entity.level() instanceof ServerLevel server && server.getServer().isSameThread()
+                    && entity.tryQueuePush(worldPoint, impulse);
         }
 
         @Override public boolean setThrottle(double throttle) {

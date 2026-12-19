@@ -1194,13 +1194,10 @@ impl ContactConstraintsSet {
         four: &mut [ImpulseSlot<SimdReal>],
         init_p: bool,
     ) -> (Real, Real) {
-        let one_split = self
-            .velocity_constraints
-            .iter()
-            .map(|c| c.num_contacts as usize)
-            .sum::<usize>();
-        let (one_two, one_one) = one.split_at_mut(one_split);
 
+        // AEROLITH: slots were written two-body first, then one-body. Keep the
+        // cursor across both batches instead of re-reading every two-body row
+        // merely to find the split on every refinement sweep.
         let mut changed = 0.0;
         let mut fastest = 0.0 as Real;
         let mut wide_changed = SimdReal::splat(0.0);
@@ -1210,7 +1207,7 @@ impl ContactConstraintsSet {
         for c in &mut self.velocity_constraints {
             c.solve(solver_vels, true, D == 3);
             let n = c.num_contacts as usize;
-            for (e, slot) in c.elements[..n].iter().zip(&mut one_two[at..at + n]) {
+            for (e, slot) in c.elements[..n].iter().zip(&mut one[at..at + n]) {
                 let [t0, t1] = e.tangent_part.impulse.data.0[0];
                 let (ec, fc) = slot.measure::<D>([e.normal_part.impulse, t0, t1], init_p);
                 changed += ec;
@@ -1224,11 +1221,10 @@ impl ContactConstraintsSet {
             }
         }
 
-        let mut at = 0usize;
         for c in &mut self.velocity_one_body_constraints {
             c.solve(solver_vels, true, D == 3);
             let n = c.num_contacts as usize;
-            for (e, slot) in c.elements[..n].iter().zip(&mut one_one[at..at + n]) {
+            for (e, slot) in c.elements[..n].iter().zip(&mut one[at..at + n]) {
                 let [t0, t1] = e.tangent_part.impulse.data.0[0];
                 let (ec, fc) = slot.measure::<D>([e.normal_part.impulse, t0, t1], init_p);
                 changed += ec;
@@ -1244,18 +1240,12 @@ impl ContactConstraintsSet {
 
         #[cfg(feature = "simd-is-enabled")]
         {
-            let four_split = self
-                .simd_velocity_constraints
-                .iter()
-                .map(|c| c.num_contacts as usize)
-                .sum::<usize>();
-            let (four_two, four_one) = four.split_at_mut(four_split);
 
             let mut at = 0usize;
             for c in &mut self.simd_velocity_constraints {
                 c.solve(solver_vels, true, D == 3);
                 let n = c.num_contacts as usize;
-                for (e, slot) in c.elements[..n].iter().zip(&mut four_two[at..at + n]) {
+                for (e, slot) in c.elements[..n].iter().zip(&mut four[at..at + n]) {
                     let [t0, t1] = e.tangent_part.impulse.data.0[0];
                     let (ec, fc) = slot.measure::<D>([e.normal_part.impulse, t0, t1], init_p);
                     wide_changed += ec;
@@ -1264,11 +1254,10 @@ impl ContactConstraintsSet {
                 at += n;
             }
 
-            let mut at = 0usize;
             for c in &mut self.simd_velocity_one_body_constraints {
                 c.solve(solver_vels, true, D == 3);
                 let n = c.num_contacts as usize;
-                for (e, slot) in c.elements[..n].iter().zip(&mut four_one[at..at + n]) {
+                for (e, slot) in c.elements[..n].iter().zip(&mut four[at..at + n]) {
                     let [t0, t1] = e.tangent_part.impulse.data.0[0];
                     let (ec, fc) = slot.measure::<D>([e.normal_part.impulse, t0, t1], init_p);
                     wide_changed += ec;
@@ -1291,18 +1280,11 @@ impl ContactConstraintsSet {
         beta: Real,
         restart: bool,
     ) {
-        let one_split = self
-            .velocity_constraints
-            .iter()
-            .map(|c| c.num_contacts as usize)
-            .sum::<usize>();
-        let (one_two, one_one) = one.split_at_mut(one_split);
 
-        macro_rules! step_slice(($constraints: ident, $slots: ident, $b: expr) => {
-            let mut at = 0usize;
+        macro_rules! step_slice(($constraints: ident, $slots: ident, $at: ident, $b: expr) => {
             for c in &mut self.$constraints {
                 let n = c.num_contacts as usize;
-                for (e, slot) in c.elements[..n].iter_mut().zip(&mut $slots[at..at + n]) {
+                for (e, slot) in c.elements[..n].iter_mut().zip(&mut $slots[$at..$at + n]) {
                     if restart {
                         let [t0, t1] = e.tangent_part.impulse.data.0[0];
                         slot.sync_old::<D>([e.normal_part.impulse, t0, t1]);
@@ -1311,22 +1293,18 @@ impl ContactConstraintsSet {
                         slot.advance_raw::<D>([&mut e.normal_part.impulse, t0, t1], $b);
                     }
                 }
-                at += n;
+                $at += n;
             }
         });
-        step_slice!(velocity_constraints, one_two, beta);
-        step_slice!(velocity_one_body_constraints, one_one, beta);
+        let mut at = 0usize;
+        step_slice!(velocity_constraints, one, at, beta);
+        step_slice!(velocity_one_body_constraints, one, at, beta);
         #[cfg(feature = "simd-is-enabled")]
         {
             let wide_beta = SimdReal::splat(beta);
-            let four_split = self
-                .simd_velocity_constraints
-                .iter()
-                .map(|c| c.num_contacts as usize)
-                .sum::<usize>();
-            let (four_two, four_one) = four.split_at_mut(four_split);
-            step_slice!(simd_velocity_constraints, four_two, wide_beta);
-            step_slice!(simd_velocity_one_body_constraints, four_one, wide_beta);
+            let mut at = 0usize;
+            step_slice!(simd_velocity_constraints, four, at, wide_beta);
+            step_slice!(simd_velocity_one_body_constraints, four, at, wide_beta);
         }
     }
 

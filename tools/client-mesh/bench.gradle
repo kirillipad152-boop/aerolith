@@ -1,0 +1,34 @@
+// Use as an init script from the repository root with -I tools/client-mesh/bench.gradle.
+// Adds developer-only tasks. The empty plot fixture is never on a game/production classpath.
+gradle.projectsEvaluated {
+    def p = rootProject
+    def src = p.layout.projectDirectory.dir('tools/client-mesh')
+    def output = p.layout.buildDirectory.dir('client-mesh-bench')
+    def cp = p.files(p.tasks.named('compileJava', JavaCompile).flatMap { it.destinationDirectory }) + p.configurations.testRuntimeClasspath
+    def buildBench = p.tasks.register('compileMeshBench', JavaCompile) {
+        dependsOn p.tasks.named('compileJava')
+        source src.file('ClientMeshBench.java')
+        destinationDirectory = output.map { it.dir('bench') }
+        classpath = cp
+        javaCompiler = p.javaToolchains.compilerFor(p.java.toolchain)
+    }
+    def buildFixture = p.tasks.register('compileMeshFixture', JavaCompile) {
+        source p.fileTree(src.dir('fixture')) { include '*.java' }
+        destinationDirectory = output.map { it.dir('fixture') }
+        classpath = p.files(buildBench.flatMap { it.destinationDirectory }) + cp
+        javaCompiler = p.javaToolchains.compilerFor(p.java.toolchain)
+    }
+    p.tasks.register('clientMeshRegression', JavaExec) {
+        mainClass = 'dev.aerolith.ClientMeshRegression'
+        classpath = p.files(buildFixture.flatMap { it.destinationDirectory }, buildBench.flatMap { it.destinationDirectory }) + cp
+        javaLauncher = p.javaToolchains.launcherFor(p.java.toolchain)
+    }
+    p.tasks.register('clientMeshBench', JavaExec) {
+        mainClass = 'dev.aerolith.ClientMeshBench'
+        classpath = p.files(buildBench.flatMap { it.destinationDirectory }) + cp
+        minHeapSize = '160m'
+        maxHeapSize = '330m'
+        jvmArgs '-XX:ActiveProcessorCount=1'
+        javaLauncher = p.javaToolchains.launcherFor(p.java.toolchain)
+    }
+}

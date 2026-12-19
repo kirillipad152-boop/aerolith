@@ -3,11 +3,9 @@ package dev.aerolith;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.LongConsumer;
 
 import it.unimi.dsi.fastutil.doubles.DoubleArrayList;
@@ -43,7 +41,7 @@ final class Terrain {
     private final int minSection;
     private final FrictionConfig materials;
     private final Long2ObjectOpenHashMap<Tile> tiles = new Long2ObjectOpenHashMap<>();
-    private final Set<ChunkPos> available = new HashSet<>();
+    private final LoadedColumnIndex available = new LoadedColumnIndex();
     private final ArrayList<Tile> order = new ArrayList<>();
     private final ArrayList<Tile> stale = new ArrayList<>();
     private int cursorTile;
@@ -92,8 +90,7 @@ final class Terrain {
     }
 
     void chunkChanged(ChunkPos chunk, boolean loaded) {
-        if (loaded) available.add(chunk);
-        else available.remove(chunk);
+        available.update(chunk, loaded);
         for (int y = minSection; y <= level.getMaxSectionY(); y++) {
             Tile tile = tiles.get(BlockPos.asLong(chunk.x(), y, chunk.z()));
             if (tile != null) mark(tile);
@@ -102,12 +99,12 @@ final class Terrain {
 
     Map<ChunkPos, Range> loadedColumns(int x1, int y1, int z1, int x2, int y2, int z2) {
         Map<ChunkPos, Range> ranges = new HashMap<>();
-        for (ChunkPos pos : available) {
+        var source = level.getChunkSource();
+        available.forEach(x1, z1, x2, z2, pos -> {
             int x = pos.x(), z = pos.z();
-            if (x >= x1 && x <= x2 && z >= z1 && z <= z2 && level.getChunkSource().getChunkNow(x, z) != null) {
-                ranges.put(pos, new Range(x, y1, z, x, y2, z));
-            }
-        }
+            // A reported chunk can still be transitioning; the index does not bypass this check.
+            if (source.getChunkNow(x, z) != null) ranges.put(pos, new Range(x, y1, z, x, y2, z));
+        });
         return ranges;
     }
 

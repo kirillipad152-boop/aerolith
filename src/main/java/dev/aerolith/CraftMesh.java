@@ -49,6 +49,11 @@ public final class CraftMesh {
     private final Long2ObjectOpenHashMap<Section> sections = new Long2ObjectOpenHashMap<>();
     private final RandomSource probes = RandomSource.create();
     private int madeIn = -1;
+    // The section map is client-thread owned. Keep its distinct iteration orders: the light sampler
+    // uses toArray exactly as before, while the renderer publishes the original stream order.
+    private Section[] probeSections;
+    private List<Geometry> drawSnapshot;
+    private boolean pendingBuild = true;
 
     private CraftMesh(CraftEntity craft) { this.craft = craft; }
 
@@ -100,6 +105,7 @@ public final class CraftMesh {
     static void changed(CraftEntity craft, BlockPos pos) {
         CraftMesh mesh = MESHES.get(craft);
         if (mesh == null) return;
+        mesh.pendingBuild = true;
         for (int x = pos.getX() - 1 >> 4; x <= pos.getX() + 1 >> 4; x++) {
             for (int y = pos.getY() - 1 >> 4; y <= pos.getY() + 1 >> 4; y++) {
                 for (int z = pos.getZ() - 1 >> 4; z <= pos.getZ() + 1 >> 4; z++) mesh.section(x, y, z).stale = true;
@@ -117,7 +123,15 @@ public final class CraftMesh {
     }
 
     private Section section(int x, int y, int z) {
-        return sections.computeIfAbsent(SectionPos.asLong(x, y, z), key -> new Section(new BlockPos(x << 4, y << 4, z << 4)));
+        long key = SectionPos.asLong(x, y, z);
+        Section section = sections.get(key);
+        if (section == null) {
+            section = new Section(new BlockPos(x << 4, y << 4, z << 4));
+            sections.put(key, section);
+            probeSections = null;
+            drawSnapshot = null;
+        }
+        return section;
     }
 
     /** Only what the light of the world does to a craft is looked for here; changes of blocks are reported. */
@@ -144,7 +158,8 @@ public final class CraftMesh {
     private void probeLight(PlotLevel plot, int count) {
         if (sections.isEmpty()) return;
         plot.view(craft);
-        Section[] all = sections.values().toArray(Section[]::new);
+        Section[] all = probeSections;
+        if (all == null) probeSections = all = sections.values().toArray(Section[]::new);
         for (int i = 0; i < count; i++) {
             Section section = all[probes.nextInt(all.length)];
             if (section.relight || section.litCells.length == 0) continue;
@@ -152,6 +167,7 @@ public final class CraftMesh {
             if (plot.light(section.litCells[cell]) != section.litAs[cell]) {
                 // Light that reaches one block seldom stops there.
                 for (Section other : all) other.relight = true;
+                pendingBuild = true;
                 return;
             }
         }
@@ -162,6 +178,9 @@ public final class CraftMesh {
     private void update(PlotLevel plot) {
         if (madeIn != epoch) {
             madeIn = epoch;
+            probeSections = null;
+            drawSnapshot = null;
+            pendingBuild = true;
             var old = new Long2ObjectOpenHashMap<>(sections);
             sections.clear();
             for (long key : craft.chunkKeys()) {
@@ -181,11 +200,17 @@ public final class CraftMesh {
                 }
             }
         }
+        if (!pendingBuild) return;
+        pendingBuild = false;
         for (Section section : sections.values()) {
+            if (!section.stale && !section.relight) continue;
             boolean light = section.relight && ticks - section.madeAt >= RELIGHT_TICKS;
-            if (!section.stale && !light) continue;
-            if (built && spent >= (section.stale ? BUILD_BUDGET : LIGHT_BUDGET)) continue;
+            if ((!section.stale && !light) || (built && spent >= (section.stale ? BUILD_BUDGET : LIGHT_BUDGET))) {
+                pendingBuild = true; // A later frame must retry after its relight delay or shared budget.
+                continue;
+            }
             long start = System.nanoTime();
+            drawSnapshot = null; // Never mutate a list held by an already extracted render state.
             make(section, plot);
             spent += System.nanoTime() - start;
             built = true;
@@ -253,7 +278,10 @@ public final class CraftMesh {
     static List<Geometry> extract(CraftEntity craft, PlotLevel plot) {
         CraftMesh mesh = MESHES.computeIfAbsent(craft, CraftMesh::new);
         mesh.update(plot);
-        return mesh.sections.values().stream().flatMap(section -> section.geometry.stream()).toList();
+        if (mesh.drawSnapshot == null) {
+            mesh.drawSnapshot = mesh.sections.values().stream().flatMap(section -> section.geometry.stream()).toList();
+        }
+        return mesh.drawSnapshot;
     }
 
     /** The vanilla fluid renderer writes complete vertices. */

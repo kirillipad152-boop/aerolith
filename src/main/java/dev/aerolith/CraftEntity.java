@@ -91,6 +91,7 @@ public final class CraftEntity extends Entity {
     private final Quaternionf previousRotation = new Quaternionf();
     private final Quaternionf viewRotation = new Quaternionf();
     private Hull hull;
+    FloodCompartments floodCompartments;
     /**
      * Mass that add-ons put into blocks (propellant, cargo): kilograms per block cell, by offset. It is not part of the
      * hull. A block that is removed takes what it held with it, and a piece that breaks off keeps what its blocks held.
@@ -730,6 +731,7 @@ public final class CraftEntity extends Entity {
 
     /** A piece that broke off keeps the mass its blocks held. */
     void inheritExtraMass(CraftEntity parent, Collection<CraftBlock> blocks) {
+        FloodCompartments.inherit(parent, this);
         extraMass.clear();
         for (CraftBlock block : blocks) {
             double kg = parent.extraMass.get(block.offset().asLong());
@@ -1057,7 +1059,14 @@ public final class CraftEntity extends Entity {
 
     /** Something leans on this craft from the side: an impulse at a world point, applied before the next step. */
     void queuePush(Vec3 point, Vec3 impulse) {
-        if (!anchored() && pushes.size() < 64) pushes.add(new Vec3[] {point, impulse});
+        tryQueuePush(point, impulse);
+    }
+
+    boolean tryQueuePush(Vec3 point, Vec3 impulse) {
+        if (anchored() || isRemoved() || pushes.size() >= 64 || !StepHooks.within(point, StepHooks.MAX_WORLD_COORD)
+                || !StepHooks.within(impulse, StepHooks.MAX_IMPULSE)) return false;
+        pushes.add(new Vec3[] {point, impulse});
+        return true;
     }
 
     int pendingPushes() {
@@ -1152,6 +1161,7 @@ public final class CraftEntity extends Entity {
             for (long key : extraMass.keySet()) masses.add(net.minecraft.nbt.DoubleTag.valueOf(extraMass.get(key)));
             tag.put("ExtraMass", masses);
         }
+        if (floodCompartments != null) floodCompartments.save(tag);
         if (owner != null) {
             tag.store("Owner", UUIDUtil.CODEC, owner);
         }
@@ -1185,7 +1195,7 @@ public final class CraftEntity extends Entity {
         if (plot == null) {
             unreadable = new CompoundTag();
             for (String key : List.of("Owner", "MotionSI", "Anchored", "LoadsChunks", "FlightSpeedLimit",
-                    "ExtraMassBlocks", "ExtraMass", "PlotId", "PlotOrigin", "PlotChunks", "Hull")) {
+                    "ExtraMassBlocks", "ExtraMass", "FloodRooms", "PlotId", "PlotOrigin", "PlotChunks", "Hull")) {
                 if (tag.contains(key)) unreadable.put(key, tag.get(key).copy());
             }
             Aerolith.LOG.warn("Cannot reach the plot dimension for Aerolith craft {}; keeping its saved data unchanged", getUUID());
@@ -1198,6 +1208,7 @@ public final class CraftEntity extends Entity {
             loadCells();
             buildHull();
             loadExtraMass(tag);
+            floodCompartments = FloodCompartments.load(this, tag);
             refreshSavedFences = true;
         } else if (tag.get("Hull") instanceof ListTag legacy) {
             migrate(plot, legacy);

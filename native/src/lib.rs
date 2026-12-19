@@ -24,6 +24,7 @@ mod docking;
 mod environment;
 mod fluids;
 mod free_flight;
+mod wind_rest;
 mod gas;
 mod gas_bridge;
 #[cfg(test)]
@@ -245,6 +246,8 @@ struct Craft {
     boxes: Vec<BoxShape>,
     /// Sealed interior cavity boxes that displace water for buoyancy without colliding or adding interior drag.
     cavity_boxes: Vec<BoxShape>,
+    /// Opt-in displacement correction only (empty for all ordinary bodies).
+    flood_corrections: Vec<(BoxShape, f64)>,
     surfaces: Vec<Surface>,
     /// Indices in surface order, so powered substeps visit only the engines.
     thrusters: Box<[usize]>,
@@ -254,6 +257,8 @@ struct Craft {
     air_loads: Vec<fluids::AirLoad>,
     frozen: Option<RigidBodyVelocity>,
     dock_count: usize,
+    local_wind: Option<Vec3>,
+    last_sampled_wind: Vec3,
     throttle: f64,
     /// How far the flaps are down, from 0 to 1.
     flaps: f64,
@@ -347,6 +352,7 @@ struct World {
     flight_bounds: Option<(Vec3, Vec3)>,
     flight: free_flight::Flight,
     last_wind: Vec3,
+    support_wind_sleep: bool,
     environment: Environment,
     fluid_scratch: fluids::Scratch,
     pipeline: PhysicsPipeline,
@@ -507,12 +513,15 @@ impl World {
             shadow: fluids::Shadow::new(&boxes, &surfaces),
             boxes,
             cavity_boxes,
+            flood_corrections: Vec::new(),
             translation_surfaces: fluids::translation_surfaces(&surfaces, &[]),
             surfaces,
             thrusters: thrusters.into_boxed_slice(),
             air_loads: Vec::new(),
             frozen: None,
             dock_count: 0,
+            local_wind: None,
+            last_sampled_wind: self.last_wind,
             throttle: 0.0,
             flaps: 0.0,
             angular_target: Vec3::zeros(),
@@ -556,6 +565,18 @@ impl World {
             com_geometry(&craft.boxes, &craft.cavity_boxes, &craft.surfaces, &after);
         self.dirty = true;
         Ok(())
+    }
+
+    fn set_flood_displacement(&mut self, id: i64, values: &[f64]) -> Result<()> {
+        let mut next = Vec::new();
+        for r in records::<7>(values, 4)? {
+            bound([r[6]], -1., 1., "invalid flooded displacement fraction")?;
+            next.push((BoxShape::parse(r, MAX_LOCAL_COORD, 4.)?, r[6]));
+        }
+        let craft = self.crafts.get_mut(&id).ok_or(Fault::Argument("unknown body handle"))?;
+        craft.flood_corrections = next;
+        // No collider/transform changed. Wake this body, not the global contact-query pipeline.
+        self.wake(id)
     }
 
     fn remove_body(&mut self, id: i64) -> Result<()> {
@@ -951,9 +972,11 @@ impl World {
             MAX_MEDIUM_SPEED,
             "wind out of range",
         )?;
-        let wind_changed = wind != self.last_wind;
         self.last_wind = wind;
         for craft in self.crafts.as_mut_slice() {
+            let wind = craft.local_wind.unwrap_or(wind);
+            let wind_changed = wind != craft.last_sampled_wind;
+            craft.last_sampled_wind = wind;
             craft.moved = false;
             let body = &self.bodies[craft.handle];
             if craft.frozen.is_none()
@@ -964,7 +987,9 @@ impl World {
                         .changed_near(body.center_of_mass().coords, craft.radius))
                     || ((wind_changed || wind != Vec3::zeros())
                         && self.environment.air_density_at(body.center_of_mass().coords) > 0.
-                        && (wind_changed || !Self::supported(&self.narrow_phase, body))))
+                        && (wind_changed || !Self::supported(&self.narrow_phase, body))
+                        && !(self.support_wind_sleep && !self.dirty && wind_rest::balanced(
+                            craft, body, &self.narrow_phase, &self.colliders, &self.water, self.environment, wind))))
             {
                 self.bodies[craft.handle].wake_up(true);
                 self.profile.wakes += 1;
@@ -998,6 +1023,7 @@ impl World {
                 }
                 if free {
                     has_free = true;
+                    let wind = craft.local_wind.unwrap_or(wind);
                     let steps = free_flight::advance(
                         self.bodies.disabled_motion_mut(craft.handle).unwrap(),
                         craft,
@@ -1062,6 +1088,7 @@ impl World {
                     craft.max_spin,
                 ));
                 let sample = sub + 1 == substeps && watch.binary_search(&craft.id).is_ok();
+                let wind = craft.local_wind.unwrap_or(wind);
                 fluids::apply_forces(body, craft, &self.water, self.environment, wind, dt, &mut self.fluid_scratch, sample)?;
                 cap_velocities(body, craft.max_speed, craft.max_spin)?;
                 // Foreseen contacts stop a body at the surface, but only along its linear path. The exact sweep rebuilds a
@@ -1209,12 +1236,7 @@ fn finish_motion(
     cap_velocities(body, max_speed, max_spin)?;
     cap_motion(body, com, rotation, dt, max_speed, max_spin)?;
     if let Some((min, max)) = bounds {
-        constrain_to_world(
-            body,
-            com.coords - rotation * body.local_center_of_mass().coords,
-            min,
-            max,
-        );
+        constrain_to_world(body, com, rotation, min, max);
     }
     Ok(())
 }
@@ -1315,8 +1337,12 @@ fn cap_motion(
         return Err(Fault::State("physics produced a non-finite pose"));
     }
     let distance = max_speed * dt;
-    let angle = rotation.angle_to(current);
-    if travel.norm_squared() > distance * distance || angle > max_spin * dt {
+    if let Some(angle) = motion_cap_angle(
+        &rotation,
+        current,
+        max_spin * dt,
+        travel.norm_squared() > distance * distance,
+    ) {
         let com = start + limit(travel, distance);
         let rot = rotation.slerp(current, (max_spin * dt / angle).min(1.0));
         body.set_position(
@@ -1328,6 +1354,29 @@ fn cap_motion(
         );
     }
     Ok(())
+}
+
+// A position clamp needs the actual angle for slerp. Otherwise a cheap upper
+// bound often proves the original angular check false. For the same relative
+// quaternion nalgebra uses, angle = 2 atan2(|v|, |w|), so for |w| > 0:
+// angle <= 2 |v| / |w| <= 2 (|x| + |y| + |z|) / |w|. The 1% margin
+// leaves the entire numerical boundary on the original exact path.
+#[inline]
+fn motion_cap_angle(
+    from: &UnitQuaternion<f64>,
+    to: &UnitQuaternion<f64>,
+    max_angle: f64,
+    over_distance: bool,
+) -> Option<f64> {
+    let delta = from.rotation_to(to);
+    let q = delta.quaternion();
+    if !over_distance
+        && 2.0 * (q.i.abs() + q.j.abs() + q.k.abs()) < (0.99 * max_angle) * q.w.abs()
+    {
+        return None;
+    }
+    let angle = delta.angle();
+    (over_distance || angle > max_angle).then_some(angle)
 }
 
 fn bound_impulse(impulse: Vec3, point: Pos) -> Result<()> {
@@ -1345,8 +1394,14 @@ fn bound_impulse(impulse: Vec3, point: Pos) -> Result<()> {
     )
 }
 
-fn constrain_to_world(body: &mut RigidBody, prior: Vec3, min: Vec3, max: Vec3) {
+fn constrain_to_world(body: &mut RigidBody, com: Pos, rotation: UnitQuaternion<f64>, min: Vec3, max: Vec3) {
     let position = *body.translation();
+    // The prior origin only widens the allowed interval. Any origin already
+    // inside the current bounds remains unchanged, even after a border shrink.
+    if (0..3).all(|i| min[i] <= position[i] && position[i] <= max[i]) {
+        return;
+    }
+    let prior = com.coords - rotation * body.local_center_of_mass().coords;
     let mut constrained = position;
     let mut velocity = *body.linvel();
     for axis in 0..3 {

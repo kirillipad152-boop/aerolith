@@ -2711,3 +2711,118 @@ fn docking_wakes_and_keeps_linked_bodies_out_of_independent_flight() {
     world.advance(ZERO).unwrap();
     assert!(!world.bodies[world.crafts[&2].handle].is_enabled());
 }
+
+#[test]
+fn flood_displacement_is_fractional_and_does_not_double_count_a_repaired_room() {
+    // Fully submerged asymmetric room: retained buoyancy must generate a moment as well as lift.
+    // Native sealed + a negative partial correction and native open + a positive correction
+    // represent the same amount of trapped air, without changing inertia or injecting drag.
+    fn sample(sealed: bool, correction: Option<f64>) -> Vec<f64> {
+        let mut w = World::default();
+        let mut water = Vec::new();
+        for x in -3..=3 { for y in -4..=2 { for z in -3..=3 {
+            water.extend([x as f64, y as f64, z as f64, 1., 0., 0., 0.]);
+        }}}
+        w.water.replace(1, &water).unwrap();
+        let masses = [0., 0., 0., 0.5, 0.5, 0.5, 2000.];
+        let boxes = [0., 0., 0., 0.5, 0.5, 0.5, 0.5, 0.];
+        let cavity = [1., 0., 0., 0.5, 0.5, 0.5];
+        w.add_body_with_cavities(1, &state(0., -1., 0.), &boxes, &[], &masses, &[], &[], if sealed { &cavity } else { &[] }).unwrap();
+        assert!(w.set_flood_displacement(1, &[0., 0., 0., 0.5, 0.5, 0.5, f64::NAN]).is_err());
+        if let Some(f) = correction {
+            w.set_flood_displacement(1, &[1., 0., 0., 0.5, 0.5, 0.5, f]).unwrap();
+        }
+        run(&mut w, 1, 1)
+    }
+    let none = sample(false, None);
+    let full = sample(true, None);
+    let half = sample(false, Some(0.5));
+    let repaired = sample(true, Some(-0.5));
+    assert!(none[8] < half[8] && half[8] < full[8]);
+    assert!(none[12] < half[12] && half[12] < full[12]);
+    for i in 0..13 { assert!((half[i] - repaired[i]).abs() < 1e-11, "state {i}: {} vs {}", half[i], repaired[i]); }
+}
+#[path = "tests/articulation.rs"]
+mod articulation;
+
+#[test]
+fn supported_wind_rest_skips_mild_gusts_but_wakes_at_slip_and_loss_of_support() {
+    let (mut w, _) = resting_world(&[0.,0.5,0.,0.,1.,0.,0.,1.]);
+    w.support_wind_sleep = true;
+    for _ in 0..400 { w.advance(Vec3::zeros()).unwrap(); }
+    let b=w.crafts[&1].handle;
+    assert!(w.bodies[b].is_sleeping());
+    let wakes=w.profile.wakes;
+    for i in 0..60 {
+        w.advance(Vec3::new(-2.-(i as f64)/180.,0.,0.)).unwrap();
+        assert!(w.bodies[b].is_sleeping(), "mild gust triggered a wake at {i}");
+    }
+    assert_eq!(w.profile.wakes,wakes);
+    w.advance(Vec3::new(-100.,0.,0.)).unwrap();
+    assert!(!w.bodies[b].is_sleeping());
+    assert!(w.bodies[b].linvel().x < 0.);
+    let (mut w, _) = resting_world(&[]);
+    w.support_wind_sleep = true;
+    for _ in 0..400 { w.advance(Vec3::zeros()).unwrap(); }
+    w.set_terrain(1,&[]).unwrap();
+    for _ in 0..30 { w.advance(Vec3::new(3.,0.,0.)).unwrap(); }
+    assert!(w.bodies[w.crafts[&1].handle].translation().y < 0.);
+}
+
+#[test]
+fn a_local_wind_override_affects_only_its_body_and_clears() {
+    let mut w=World::default();
+    let panel=[0.,0.5,0.,0.,1.,0.,0.,1.];
+    w.add_uniform(1,&state(0.,10.,0.),&CUBE,&panel).unwrap();
+    w.add_uniform(2,&state(16.,10.,0.),&CUBE,&panel).unwrap();
+    let flow=Vec3::new(-25.,0.,0.);
+    w.craft_mut(1).unwrap().local_wind=Some(Vec3::zeros());
+    w.advance(flow).unwrap();
+    let a=w.crafts[&1].handle; let b=w.crafts[&2].handle;
+    assert!(w.bodies[a].linvel().x.abs() < 1e-12);
+    assert!(w.bodies[b].linvel().x < -0.001);
+    w.craft_mut(1).unwrap().local_wind=None;
+    w.advance(flow).unwrap();
+    assert!(w.bodies[a].linvel().x < -0.001);
+}
+
+#[test]
+fn wind_rest_rejects_slip_tip_wet_and_jointed_hulls() {
+    let panel = [0.,0.5,0.,0.,1.,0.,0.,1.];
+    // A nearly frictionless floor cannot take even a small horizontal load.
+    let (mut slip, _) = resting_world(&panel);
+    slip.support_wind_sleep = true;
+    slip.set_terrain(1,&[0.,-0.5,0.,600.,0.5,600.,1e-6,0.]).unwrap();
+    for _ in 0..400 { slip.advance(Vec3::zeros()).unwrap(); }
+    let b=slip.crafts[&1].handle;
+    assert!(slip.bodies[b].is_sleeping());
+    slip.advance(Vec3::new(-5.,0.,0.)).unwrap();
+    assert!(!slip.bodies[b].is_sleeping());
+    // Moment alone tips this broad-friction hull: panel high above the support polygon.
+    let mut high=panel; high[2]=12.;
+    let (mut tip, _) = resting_world(&high);
+    tip.support_wind_sleep = true;
+    for _ in 0..400 { tip.advance(Vec3::zeros()).unwrap(); }
+    let b=tip.crafts[&1].handle;
+    assert!(tip.bodies[b].is_sleeping());
+    tip.advance(Vec3::new(-15.,0.,0.)).unwrap();
+    assert!(!tip.bodies[b].is_sleeping());
+    assert!(tip.bodies[b].angvel().z.abs()>0.001);
+    let (mut wet, _) = resting_world(&panel);
+    wet.support_wind_sleep=true;
+    for _ in 0..400 { wet.advance(Vec3::zeros()).unwrap(); }
+    let b=wet.crafts[&1].handle;
+    assert!(wet.bodies[b].is_sleeping());
+    wet.water.replace(1,&[0.,0.,0.,1.,0.,0.,0.]).unwrap();
+    wet.advance(Vec3::new(-2.,0.,0.)).unwrap();
+    assert!(!wet.bodies[b].is_sleeping());
+    let (mut link,s) = resting_world(&panel); let mut s2=s; s2[0]+=3.;
+    link.add_uniform(2,&s2,&CUBE,&panel).unwrap();
+    link.add_dock(99,1,2,Vec3::new(1.5,0.5,0.)).unwrap();
+    link.support_wind_sleep=true;
+    for _ in 0..400 { link.advance(Vec3::zeros()).unwrap(); }
+    let b=link.crafts[&1].handle;
+    assert!(link.bodies[b].is_sleeping());
+    link.advance(Vec3::new(-2.,0.,0.)).unwrap();
+    assert!(!link.bodies[b].is_sleeping());
+}

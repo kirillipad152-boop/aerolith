@@ -9,7 +9,10 @@ import dev.aerolith.gas.GasLayout;
 import net.minecraft.core.BlockPos;
 import net.minecraft.gametest.framework.GameTestServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.phys.AABB;
@@ -792,13 +795,22 @@ final class GasWorld {
         return (wx, wy, wz) -> {
             pos.set(wx, wy, wz);
             BlockState state = terrain.getBlockState(pos);
-            if (state.isAir() || !state.getFluidState().isEmpty()) return false;
-            if (state.isCollisionShapeFullBlock(terrain, pos)) return true;
-            var shape = state.getCollisionShape(terrain, pos);
-            if (shape.isEmpty()) return false;
-            var box = shape.bounds();
-            return box.getXsize() * box.getYsize() * box.getZsize() >= 0.4;
+            return gasSolid(terrain, pos, state);
         };
+    }
+
+    /** One voxel per block: closed doors seal their cell; open door panels are below grid resolution. */
+    private static boolean gasSolid(ExhaustFlow.LoadedTerrain terrain, BlockPos pos, BlockState state) {
+        if (state.isAir()) return false;
+        if (state.getBlock() instanceof DoorBlock || state.getBlock() instanceof TrapDoorBlock) {
+            return !state.getValue(BlockStateProperties.OPEN);
+        }
+        if (!state.getFluidState().isEmpty()) return false;
+        if (state.isCollisionShapeFullBlock(terrain, pos)) return true;
+        var shape = state.getCollisionShape(terrain, pos);
+        if (shape.isEmpty()) return false;
+        var box = shape.bounds();
+        return box.getXsize() * box.getYsize() * box.getZsize() >= 0.4;
     }
 
     /** A cell holds terrain if a block with a real collision shape fills most of it. Scans only cells inside combined boxes. */
@@ -862,19 +874,9 @@ final class GasWorld {
                                 int cell = row + lx;
                                 if (domain.region[cell] == 0) continue;
                                 BlockState state = section.getBlockState(wx & 15, s_y, sz);
-                                if (state.isAir() || !state.getFluidState().isEmpty()) continue;
+                                if (state.isAir()) continue;
                                 pos.set(wx, wy, wz);
-                                byte solid = 0;
-                                if (state.isCollisionShapeFullBlock(terrain, pos)) {
-                                    solid = 1;
-                                } else {
-                                    var shape = state.getCollisionShape(terrain, pos);
-                                    if (!shape.isEmpty()) {
-                                        var box = shape.bounds();
-                                        if (box.getXsize() * box.getYsize() * box.getZsize() >= 0.4) solid = 1;
-                                    }
-                                }
-                                if (solid != 0) domain.terrain[cell] = 1;
+                                if (gasSolid(terrain, pos, state)) domain.terrain[cell] = 1;
                             }
                         }
                     }

@@ -134,19 +134,24 @@ final class PlotClient {
     static java.util.List<BlockEntityRenderState> extractBlockEntities(CraftEntity craft, PlotLevel plot, float partialTick) {
         var client = Minecraft.getInstance();
         var dispatcher = client.getBlockEntityRenderDispatcher();
-        var states = new ArrayList<BlockEntityRenderState>();
-        plot.view(craft);
-        Vec3 camera = PlotGrid.toPlot(craft.plotOrigin(), Hull.rotate(craft.orientation(partialTick).conjugate(),
-                client.gameRenderer.mainCamera().position().subtract(craft.getPosition(partialTick))));
+        ArrayList<BlockEntityRenderState> states = null;
+        plot.view(craft); // Also selects the view for crack rendering after this method returns.
+        Vec3 camera = null;
         for (long key : craft.chunkKeys()) {
             LevelChunk chunk = plot.chunkAt(key);
             if (chunk == null) continue;
             for (BlockEntity entity : chunk.getBlockEntities().values()) {
                 var renderer = dispatcher.getRenderer(entity);
-                if (renderer != null && renderer.shouldRender(entity, camera)) states.add(extract(renderer, entity, partialTick, camera));
+                if (renderer == null) continue;
+                if (camera == null) camera = PlotGrid.toPlot(craft.plotOrigin(), Hull.rotate(craft.orientation(partialTick).conjugate(),
+                        client.gameRenderer.mainCamera().position().subtract(craft.getPosition(partialTick))));
+                if (renderer.shouldRender(entity, camera)) {
+                    if (states == null) states = new ArrayList<>();
+                    states.add(extract(renderer, entity, partialTick, camera));
+                }
             }
         }
-        return states;
+        return states == null ? java.util.List.of() : states;
     }
 
     private static <S extends BlockEntityRenderState> S extract(BlockEntityRenderer<BlockEntity, S> renderer,

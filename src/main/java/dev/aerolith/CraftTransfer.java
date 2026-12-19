@@ -36,7 +36,7 @@ public final class CraftTransfer {
 
     public static boolean relocate(CraftEntity craft, Vec3 origin, Quaternionf turn) {
         if (!(craft.level() instanceof ServerLevel level) || !level.getServer().isSameThread() || ACTIVE.isBound()
-                || !canRelocate(craft) || CraftDocking.isDocked(craft) || !validPosition(level, origin)
+                || !canRelocate(craft) || !validPosition(level, origin)
                 || !Float.isFinite(turn.lengthSquared()) || turn.lengthSquared() < 1e-12f) return false;
         WorldPhysics physics = WorldPhysics.of(level);
         if (!physics.betweenSteps() || !physics.isSimulated(craft)) return false;
@@ -190,7 +190,7 @@ public final class CraftTransfer {
 
     private static boolean canRelocate(CraftEntity craft) {
         return !craft.isRemoved() && craft.hull() != null && !craft.hullDirty() && !craft.anchored()
-                && !craft.isPassenger() && craft.plotId() >= 0
+                && !CraftDocking.isLinked(craft) && !craft.isPassenger() && craft.plotId() >= 0
                 && Plots.craftAt(craft.plotOrigin()) == craft;
     }
 

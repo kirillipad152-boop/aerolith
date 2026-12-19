@@ -70,6 +70,7 @@ public final class GasLayout {
         var buckets = points.size() >= 64 ? new HashMap<Bucket, ArrayList<BucketGroup>>() : null;
         // Stored keys never change; this one is only used for lookups.
         var probe = buckets == null ? null : new Bucket(0, 0, 0);
+        var range = buckets == null ? null : new SearchRange();
         double[][] positions = points.toArray(double[][]::new);
         for (int i = 0; i < positions.length; i++) {
             double[] p = positions[i];
@@ -77,9 +78,10 @@ public final class GasLayout {
             Bucket at = finite && buckets != null ? Bucket.of(p) : null;
             Cluster home = null;
             if (at != null) {
+                range.set(at, p, 16, JOIN, JOIN);
                 int first = groups.size();
                 search:
-                for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) for (int dz = -1; dz <= 1; dz++) {
+                for (int dx = range.x0; dx <= range.x1; dx++) for (int dy = range.y0; dy <= range.y1; dy++) for (int dz = range.z0; dz <= range.z1; dz++) {
                     probe.set(at.x + dx, at.y + dy, at.z + dz);
                     var local = buckets.get(probe);
                     if (local == null) continue;
@@ -152,14 +154,16 @@ public final class GasLayout {
         var buckets = new HashMap<Bucket, ArrayList<PadBucketGroup>>();
         var probe = new Bucket(0, 0, 0);
         // Do not probe terrain for isolated sources or already-shared compact groups.
+        var range = new SearchRange();
         byte[] padStatus = new byte[points.size()];
         boolean merged = false;
         for (int i = 0; i < points.size(); i++) {
             double[] p = points.get(i);
             if (!Double.isFinite(p[0]) || !Double.isFinite(p[1]) || !Double.isFinite(p[2])) continue;
             Bucket index = new Bucket((long) Math.floor(p[0] / 32), (long) Math.floor(p[1] / 32), (long) Math.floor(p[2] / 32));
+            range.set(index, p, 32, PAD_JOIN, PAD_VERTICAL_SPAN);
             int a = find(parents, groupAt[i]);
-            for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) for (int dz = -1; dz <= 1; dz++) {
+            for (int dx = range.x0; dx <= range.x1; dx++) for (int dy = range.y0; dy <= range.y1; dy++) for (int dz = range.z0; dz <= range.z1; dz++) {
                 probe.set(index.x + dx, index.y + dy, index.z + dz);
                 var neighbor = buckets.get(probe);
                 if (neighbor == null) continue;
@@ -241,6 +245,22 @@ public final class GasLayout {
         double x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
         // Keep sqrt's rounding at the inclusive JOIN boundary.
         return Math.sqrt(x * x + y * y + z * z) <= JOIN;
+    }
+
+    /** Restrict lookups to bucket faces a source can reach; iteration order stays unchanged. */
+    private static final class SearchRange {
+        int x0, x1, y0, y1, z0, z1;
+
+        void set(Bucket at, double[] p, int side, double reach, double verticalReach) {
+            double x = p[0] - (double) at.x * side, y = p[1] - (double) at.y * side, z = p[2] - (double) at.z * side;
+            // Include rounded equality on both sides. Within a power-of-two bucket
+            // the offsets are at most its side; large/saturated bucket indices only
+            // arise for inputs whose distinct doubles are already farther than JOIN.
+            double guard = 4 * Math.ulp((double) side);
+            x0 = x <= reach + guard ? -1 : 0; x1 = x >= side - reach - guard ? 1 : 0;
+            y0 = y <= verticalReach + guard ? -1 : 0; y1 = y >= side - verticalReach - guard ? 1 : 0;
+            z0 = z <= reach + guard ? -1 : 0; z1 = z >= side - reach - guard ? 1 : 0;
+        }
     }
 
     /** Power-of-two side greater than JOIN, so any eligible pair is in neighboring buckets. */
@@ -389,8 +409,10 @@ public final class GasLayout {
             double[] a = {ax, ay, az};
             for (int i = 0; i < 3; i++) {
                 if (i == dom) {
-                    if (a[i] >= 0) { min[i] = minOx - behind; max[i] = maxOx + ahead; }
-                    else { min[i] = minOx - ahead; max[i] = maxOx + behind; }
+                    int low = minOx_axis(minOx, minOy, minOz, i);
+                    int high = maxOx_axis(maxOx, maxOy, maxOz, i);
+                    min[i] = low - (a[i] >= 0 ? behind : ahead);
+                    max[i] = high + (a[i] >= 0 ? ahead : behind);
                 } else {
                     int drift = (int) Math.round(a[i] * ahead * 0.45);
                     if (drift >= 0) max[i] += Math.min(18, drift);
@@ -459,6 +481,7 @@ public final class GasLayout {
             // Trench / asymmetric pad: add arm box only where there is room past the shaft.
             addArmBox(boxes, dom, axisA, axisB, armLow, armHigh, anchorA, anchorB, reachNegA, reachPosA, slabWidthA, sMin[axisA], sMax[axisA]);
             addArmBox(boxes, dom, axisB, axisA, armLow, armHigh, anchorB, anchorA, reachNegB, reachPosB, slabWidthB, sMin[axisB], sMax[axisB]);
+            ConnectedGasRoutes.extend(boxes, probe, ax0, ay0, az0, dom, axisA, axisB, upstream, armLow, armHigh);
         }
 
         Box bounds = boxes.getFirst();

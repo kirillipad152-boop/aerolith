@@ -1,0 +1,13 @@
+modLoader="javafml"
+loaderVersion="[10,)"
+license="MIT"
+[[mods]]
+modId="jointharness"
+version="1.0"
+displayName="Private Aerolith mechanical joint test"
+[[dependencies.jointharness]]
+modId="aerolith"
+type="required"
+versionRange="[0.4.29,)"
+ordering="AFTER"
+side="BOTH"

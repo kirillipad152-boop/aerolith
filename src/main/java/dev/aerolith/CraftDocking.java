@@ -10,6 +10,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import dev.aerolith.api.Docking;
+import dev.aerolith.api.MechanicalJoints;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Quaterniond;
@@ -26,6 +27,16 @@ final class CraftDocking {
 
     static boolean isDocked(CraftEntity craft) {
         return craft.level() instanceof ServerLevel level && WorldPhysics.isDocked(level, craft);
+    }
+
+    static boolean isLinked(CraftEntity craft) {
+        return craft.level() instanceof ServerLevel level && WorldPhysics.isLinked(level, craft);
+    }
+
+    boolean hasDock(CraftEntity craft) {
+        var set = links.get(craft);
+        if (set != null) for (Link link : set) if (link.fixedDock) return true;
+        return false;
     }
 
     boolean contains(CraftEntity craft) {
@@ -51,7 +62,15 @@ final class CraftDocking {
     }
 
     Docking.Link add(CraftEntity first, CraftEntity second, long nativeId) {
-        Link link = new Link(this, first, second, nativeId);
+        return register(first, second, nativeId, true);
+    }
+
+    MechanicalJoints.Link addMechanical(CraftEntity first, CraftEntity second, long nativeId) {
+        return register(first, second, nativeId, false);
+    }
+
+    private Link register(CraftEntity first, CraftEntity second, long nativeId, boolean fixedDock) {
+        Link link = new Link(this, first, second, nativeId, fixedDock);
         links.computeIfAbsent(first, ignored -> new LinkedHashSet<>()).add(link);
         links.computeIfAbsent(second, ignored -> new LinkedHashSet<>()).add(link);
         return link;
@@ -81,13 +100,15 @@ final class CraftDocking {
         return true;
     }
 
-    private static final class Link implements Docking.Link {
+    private static final class Link implements Docking.Link, MechanicalJoints.Link {
+        private final boolean fixedDock;
         private final long nativeId;
         private final UUID firstId, secondId;
         private CraftDocking registry;
         private CraftEntity first, second;
 
-        Link(CraftDocking registry, CraftEntity first, CraftEntity second, long nativeId) {
+        Link(CraftDocking registry, CraftEntity first, CraftEntity second, long nativeId, boolean fixedDock) {
+            this.fixedDock = fixedDock;
             this.registry = registry;
             this.first = first;
             this.second = second;

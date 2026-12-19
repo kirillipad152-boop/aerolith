@@ -145,7 +145,9 @@ public interface CraftHandle {
     /** Applies a world-space impulse (N·s) at a world-space point (server-only). */
     boolean applyImpulseAt(Vec3 impulse, Vec3 worldPoint);
 
-    /** Queues an impulse (N·s) at a world-space point before the next physics step (server-only). */
+    /** Queues an impulse (N·s) at a world-space point, or returns false for an anchored/removed craft, invalid
+     * arguments, full 64-entry queue, or wrong thread. True means enqueued, not applied: subsequent anchoring
+     * or removal can discard a pending load. To target a specific native step, use {@link PhysicsSteps#listen(net.minecraft.server.level.ServerLevel, PhysicsSteps.Listener)}. */
     boolean queueLoad(Vec3 impulse, Vec3 worldPoint);
 
     /** Sets engine throttle in {@code [0.0, 1.0]} (server-only). */

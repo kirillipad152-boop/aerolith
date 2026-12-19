@@ -35,7 +35,7 @@ final class CraftStaging {
     private static boolean eligible(ServerLevel level, CraftEntity parent, ServerPlayer actor) {
         return !parent.isRemoved() && parent.level() == level && parent.plotLevel() != null
                 && parent.hull() != null && !parent.hullDirty() && !parent.anchored() && !parent.isVehicle()
-                && !CraftDocking.isDocked(parent)
+                && !CraftDocking.isLinked(parent)
                 && parent.staffHolder() < 0 && (actor == null || actor.level() == level
                 && !actor.isSpectator() && parent.canEdit(actor));
     }
@@ -138,7 +138,7 @@ final class CraftStaging {
             child.setOldPosAndRot();
             // The join veto and native binding must succeed before removing anything from the live parent.
             if (!level.addFreshEntity(child) || !eligible(level, parent, actor)
-                    || child.anchored() || CraftDocking.isDocked(child)
+                    || child.anchored() || CraftDocking.isLinked(child)
                     || !child.position().equals(parent.position()) || !child.orientation(1).equals(parent.orientation(1))) return null;
             nativeState = physics.stagingState(parent); // A join listener may have applied motion or ballast.
             if (nativeState == null) return null;

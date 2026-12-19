@@ -274,6 +274,7 @@ final class StructureTransfer {
         // Existing pending plot edits must be reflected in the hull and synchronized before copying.
         craft.settle();
         if (craft.isRemoved() || craft.hull() == null) return result(Status.INVALID_CRAFT);
+        if (strict && craft.floodCompartments != null && craft.floodCompartments.hasFill()) return result(Status.LOOSE_FLUID);
         if (strict && craft.extraMass() != 0.0) return result(Status.EXTRA_MASS);
 
         Vec3 origin = craft.position();
@@ -330,6 +331,7 @@ final class StructureTransfer {
         BooleanSupplier verify = strict ? () -> {
             // Placement listeners may interact with the source. Never discard newer data than we copied.
             if (parked(craft) != null || craft.level() != level || craft.plotLevel() != plot || craft.extraMass() != 0.0
+                    || craft.floodCompartments != null && craft.floodCompartments.hasFill()
                     || !origin.equals(craft.position()) || !orientation.equals(craft.orientation(1.0f))
                     || craft.cells().size() != sources.size()) return false;
             for (Plots.Moved source : sources) {

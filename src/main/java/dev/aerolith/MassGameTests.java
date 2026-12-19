@@ -70,6 +70,13 @@ final class MassGameTests {
         near(test, craft.additionalMass(), 10_000, 0, "added mass");
         near(test, craft.additionalMass(end), 10_000, 0, "added mass of the block");
         near(test, localCom(craft).x, (IRON_KG * 3 + 10_000 * 2) / (3 * IRON_KG + 10_000), 1.0e-9, "center of mass along the craft");
+        var snapshot = dev.aerolith.api.CraftMass.read(craft);
+        test.assertTrue(snapshot != null && snapshot.readGameTick() == level.getGameTime(), "No current mass readout");
+        near(test, snapshot.totalKilograms(), craft.mass(), 0, "readout total");
+        near(test, snapshot.blockKilograms(), craft.blockMass(), 0, "readout structure");
+        near(test, snapshot.additionalKilograms(), 10_000, 0, "readout payload");
+        near(test, snapshot.localCenterOfMass().x, localCom(craft).x, 1.0e-8, "readout local CoM");
+        near(test, snapshot.worldCenterOfMass().distanceTo(craft.centerOfMass()), 0.0, 1.0e-9, "readout world CoM");
         test.assertTrue(craft.entity().hull() == hull, "The hull was rebuilt for a change of mass");
 
         test.assertTrue(craft.setAdditionalMass(end, 0), "Removing the added mass failed");

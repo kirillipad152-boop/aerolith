@@ -29,6 +29,7 @@ pub(super) struct WaterGrid {
     tiles: HashMap<i64, Vec<Block>>,
     cells: HashMap<Block, Vec<(i64, WaterCell)>>,
     count: usize,
+    area_index: Option<WaterAreaIndex>,
     /// The boxes in which water appeared, went or changed since the last tick; a body asleep there is woken.
     changed: Vec<Area>,
     /// The box around the water of each tile.
@@ -68,6 +69,75 @@ impl Area {
 
     fn reaches(&self, center: Vec3, reach: f64) -> bool {
         (0..3).all(|i| self.high[i] >= center[i] - reach && self.low[i] <= center[i] + reach)
+    }
+}
+
+/// Exact broad phase for dry gaps inside the union of many water tile AABBs.
+/// The keys are JNI owners, not spatial coordinates. Oversized owner AABBs stay in
+/// a short fallback list, and unusually wide queries fall back to the original scan.
+#[derive(Default)]
+struct WaterAreaIndex {
+    bins: HashMap<[i32; 3], Vec<i64>>,
+    wide: Vec<i64>,
+}
+
+impl WaterAreaIndex {
+    const BUILD_AT: usize = 64;
+    const RETIRE_BELOW: usize = 32;
+    const BIN: f64 = 16.0;
+
+    // Both faces are inclusive: Area::reaches considers a boundary touch a hit.
+    fn range(low: Vec3, high: Vec3, limit: usize) -> Option<([i32; 3], [i32; 3])> {
+        let lo = std::array::from_fn(|i| (low[i] / Self::BIN).floor() as i32);
+        let hi = std::array::from_fn(|i| (high[i] / Self::BIN).floor() as i32);
+        let mut count = 1_usize;
+        for i in 0..3 {
+            let n = i64::from(hi[i]) - i64::from(lo[i]) + 1;
+            if n <= 0 || n > limit as i64 { return None; }
+            count = count.checked_mul(n as usize)?;
+            if count > limit { return None; }
+        }
+        Some((lo, hi))
+    }
+
+    fn update(&mut self, key: i64, area: Area, insert: bool) {
+        if let Some((lo, hi)) = Self::range(area.low, area.high, 8) {
+            for x in lo[0]..=hi[0] {
+                for y in lo[1]..=hi[1] {
+                    for z in lo[2]..=hi[2] {
+                        let bin = [x, y, z];
+                        if insert {
+                            self.bins.entry(bin).or_default().push(key);
+                        } else if let std::collections::hash_map::Entry::Occupied(mut e) = self.bins.entry(bin) {
+                            let keys = e.get_mut();
+                            if let Some(i) = keys.iter().position(|&k| k == key) { keys.swap_remove(i); }
+                            if keys.is_empty() { e.remove(); }
+                        }
+                    }
+                }
+            }
+        } else if insert {
+            self.wide.push(key);
+        } else if let Some(i) = self.wide.iter().position(|&k| k == key) {
+            self.wide.swap_remove(i);
+        }
+    }
+
+    fn near(&self, areas: &HashMap<i64, Area>, center: Vec3, reach: f64) -> bool {
+        let hit = |key: &i64| areas[key].reaches(center, reach);
+        let delta = Vec3::repeat(reach);
+        let Some((lo, hi)) = Self::range(center - delta, center + delta, (areas.len() / 8).clamp(4, 64)) else {
+            return areas.values().any(|area| area.reaches(center, reach));
+        };
+        if self.wide.iter().any(hit) { return true; }
+        for x in lo[0]..=hi[0] {
+            for y in lo[1]..=hi[1] {
+                for z in lo[2]..=hi[2] {
+                    if self.bins.get(&[x, y, z]).is_some_and(|keys| keys.iter().any(hit)) { return true; }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -144,6 +214,18 @@ impl WaterGrid {
                 .collect();
             self.tiles.insert(key, blocks);
         }
+        if let Some(index) = &mut self.area_index {
+            if self.areas.len() < WaterAreaIndex::RETIRE_BELOW {
+                self.area_index = None;
+            } else if !matches!((previous_area, replacement_area), (Some(a), Some(b)) if a.low == b.low && a.high == b.high) {
+                if let Some(area) = previous_area { index.update(key, area, false); }
+                if let Some(area) = replacement_area { index.update(key, area, true); }
+            }
+        } else if self.areas.len() >= WaterAreaIndex::BUILD_AT {
+            let mut index = WaterAreaIndex::default();
+            for (&owner, &area) in &self.areas { index.update(owner, area, true); }
+            self.area_index = Some(index);
+        }
         self.count = total;
         Ok(())
     }
@@ -156,7 +238,10 @@ impl WaterGrid {
     /// Whether there may be water within `reach` of `center`.
     pub(super) fn near(&self, center: Vec3, reach: f64) -> bool {
         self.bounds.is_some_and(|bounds| bounds.reaches(center, reach))
-            && self.areas.values().any(|area| area.reaches(center, reach))
+            && match &self.area_index {
+                Some(index) => index.near(&self.areas, center, reach),
+                None => self.areas.values().any(|area| area.reaches(center, reach)),
+            }
     }
 
     pub(super) fn forget_changes(&mut self) {
@@ -496,6 +581,11 @@ pub(super) fn apply_forces(
             }
             accumulate_buoyancy(&scratch.cavity_wet, com, buoyancy, &mut force, &mut torque);
         }
+        for &(shape, fraction) in &craft.flood_corrections {
+            scratch.cavity_wet.clear();
+            water.sample_cavity(&pose, shape, &frame, scratch);
+            accumulate_buoyancy(&scratch.cavity_wet, com, buoyancy * fraction, &mut force, &mut torque);
+        }
     }
     if craft.throttle > 0.0 {
         for &i in &craft.thrusters {
@@ -629,6 +719,21 @@ fn record_load(samples: &mut Vec<AirLoad>, point: Pos, impulse: Vec3) {
 
 fn cached_exposure(craft: &Craft, surface: usize) -> f64 {
     craft.shadow.as_ref().and_then(|shadow| shadow.weights.get(surface)).copied().unwrap_or(1.)
+}
+
+/// Uncapped static aerodynamic wrench in world axes, evaluated by the ordinary dry, uniform panel law.
+/// Caller excludes shadow regrouping and moving, wet or powered bodies.
+pub(super) fn rest_wind_wrench(craft: &Craft, body: &RigidBody, wind: Vec3, density: f64) -> (Vec3, Vec3) {
+    let rotation = body.rotation();
+    let relative = rotation.inverse_transform_vector(&-wind);
+    let mut f = Vec3::zeros();
+    let mut t = Vec3::zeros();
+    for s in &craft.translation_surfaces {
+        if let Some((r,_,force)) = air_impulse(craft,s,*body.local_center_of_mass(),relative,Vec3::zeros(),density,1.,None,1.) {
+            f += force; t += r.cross(&force);
+        }
+    }
+    (rotation*f,rotation*t)
 }
 
 // Keep the three returned vectors in the panel loop instead of copying them through the stack.
@@ -1041,6 +1146,99 @@ mod tests {
         };
         for _ in 0..3 {
             eprintln!("WATER_DRY original_ms={:.3} optimized_ms={:.3}", measure(&original), measure(&optimized));
+        }
+    }
+
+    #[test]
+    fn spatial_water_bounds_match_scan_through_rebuild_move_and_overlap() {
+        let mut grid = WaterGrid::default();
+        let cell = |x, y, z| [x, y, z, 1., 0., 0., 0.];
+        let check = |g: &WaterGrid| {
+            let raw = |p, r| g.areas.values().any(|a| a.reaches(p, r));
+            let mut seed = 109_u64;
+            let mut next = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 32) as i64
+            };
+            for _ in 0..4096 {
+                let p = Vec3::new(
+                    (next() % 580 - 290) as f64,
+                    (next() % 20 - 10) as f64,
+                    (next() % 580 - 290) as f64,
+                );
+                let r = [0., 0.125, 1., 15.5, 31., 128., 3000.][next() as usize % 7];
+                assert_eq!(g.near(p, r), raw(p, r), "point={p:?}, reach={r}");
+            }
+            // The broad phase must not drop contacts exactly at bin or AABB boundaries.
+            let edge = Vec3::repeat(0.25);
+            for a in g.areas.values() {
+                for p in [a.low, a.high, a.high + edge, a.low - edge] {
+                    for r in [0., 0.25] {
+                        assert_eq!(g.near(p, r), raw(p, r));
+                    }
+                }
+            }
+        };
+        for i in 0..100_i64 {
+            let (x, z) = (((i % 10) - 5) as f64 * 32., ((i / 10) - 5) as f64 * 32.);
+            grid.replace(i, &cell(x, 0., z)).unwrap();
+        }
+        assert!(grid.area_index.is_some());
+        grid.replace(200, &[cell(-960., -27., 0.), cell(950., 31., 0.)].concat()).unwrap();
+        grid.replace(201, &cell(-160., 0., -160.)).unwrap(); // Two owners overlap.
+        check(&grid);
+        grid.replace(200, &cell(-193., 2., -209.)).unwrap(); // Wide owner becomes local again.
+        grid.replace(201, &[]).unwrap();
+        grid.replace(0, &cell(16., -1., 16.)).unwrap();
+        check(&grid);
+        for i in 0..80 {
+            grid.replace(i, &[]).unwrap();
+        }
+        assert!(grid.area_index.is_none());
+        grid.forget_changes();
+        check(&grid);
+    }
+
+    #[test]
+    #[ignore = "inner-water-bounds query microbenchmark; not server MSPT"]
+    fn bench_water_queries_inside_bounds() {
+        use std::{hint::black_box, time::Instant};
+        let mut water = WaterGrid::default();
+        for x in 0..32_i64 {
+            for z in 0..32_i64 {
+                let cell = [x as f64 * 16., 0., z as f64 * 16., 1., 0., 0., 0.];
+                water.replace(x * 32 + z, &cell).unwrap();
+            }
+        }
+        let pts: Vec<_> = (0..2048).map(|n| {
+            let offset = if n % 4 == 0 { 0.25 } else { 8. };
+            Vec3::new(((n * 17 % 32) * 16) as f64 + offset, 0.5,
+                      ((n * 19 / 32 % 32) * 16) as f64 + offset)
+        }).collect();
+        let baseline = |c: Vec3, r| {
+            water.bounds.is_some_and(|b| b.reaches(c, r))
+                && water.areas.values().any(|a| a.reaches(c, r))
+        };
+        let candidate = |c: Vec3, r| water.near(c, r);
+        for &p in &pts {
+            assert_eq!(baseline(p, 0.75), candidate(p, 0.75));
+        }
+        let measure = |query: &dyn Fn(Vec3, f64) -> bool| {
+            let start = Instant::now();
+            let hits = (0..70).map(|_| {
+                pts.iter().filter(|&&p| query(black_box(p), black_box(0.75))).count()
+            }).sum::<usize>();
+            assert_eq!(hits, 70 * 512);
+            start.elapsed().as_secs_f64() * 1000.
+        };
+        for i in 0..4 {
+            let (old, new) = if i % 2 == 0 {
+                (measure(&baseline), measure(&candidate))
+            } else {
+                let new = measure(&candidate);
+                (measure(&baseline), new)
+            };
+            eprintln!("WATER_INNER areas=1024 queries=143360 hits=35840 original_ms={old:.3} indexed_ms={new:.3}");
         }
     }
 

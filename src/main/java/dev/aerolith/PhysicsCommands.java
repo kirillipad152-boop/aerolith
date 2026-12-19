@@ -30,6 +30,31 @@ final class PhysicsCommands {
                             craft.blocks().size(), format(craft.mass()), format(craft.speed()), format(craft.spin())), false);
                     return 1;
                 })))
+                .then(FloodCommands.command())
+                .then(Commands.literal("mass").then(Commands.argument("craft", EntityArgument.entity()).executes(context -> {
+                    if (!(EntityArgument.getEntity(context, "craft") instanceof CraftEntity craft)) return unsuitable(context);
+                    var m = InternalApi.massSnapshot(craft);
+                    if (m == null) return unsuitable(context);
+                    var age = m.pose() == null ? Component.translatable("message.aerolith.pose_unknown") :
+                            Component.translatable("message.aerolith.pose_age", Math.max(0, m.readGameTick() - m.pose().sampledGameTick()));
+                    context.getSource().sendSuccess(() -> Component.translatable("message.aerolith.mass_readout",
+                            format(m.totalKilograms()), format(m.blockKilograms()), format(m.additionalKilograms()),
+                            coordinates(m.localCenterOfMass()), coordinates(m.worldCenterOfMass()), age), false);
+                    return 1;
+                }).then(Commands.literal("mark").executes(context -> {
+                    var source = context.getSource();
+                    if (!(EntityArgument.getEntity(context, "craft") instanceof CraftEntity craft)) return unsuitable(context);
+                    var player = source.getPlayerOrException();
+                    var m = InternalApi.massSnapshot(craft);
+                    if (m == null || player.level() != craft.level()) return unsuitable(context);
+                    var at = m.worldCenterOfMass();
+                    // Private marker; do not broadcast coordinates/particles or claim to render through opaque hulls.
+                    boolean sent = player.level().sendParticles(player, net.minecraft.core.particles.ParticleTypes.END_ROD,
+                            false, false, at.x, at.y, at.z, 8, .015, .015, .015, .005);
+                    if (!sent) { source.sendFailure(Component.translatable("message.aerolith.mass_marker_far")); return 0; }
+                    source.sendSuccess(() -> Component.translatable("message.aerolith.mass_marker", coordinates(at)), false);
+                    return 1;
+                }))))
                 .then(Commands.literal("assemble").requires(s -> net.minecraft.commands.Commands.LEVEL_GAMEMASTERS.check(s.permissions()))
                         .then(Commands.argument("from", BlockPosArgument.blockPos())
                                 .then(Commands.argument("to", BlockPosArgument.blockPos()).executes(context -> {
@@ -101,6 +126,7 @@ final class PhysicsCommands {
         var command = Commands.literal("wind")
                 .requires(s -> net.minecraft.commands.Commands.LEVEL_GAMEMASTERS.check(s.permissions()))
                 .executes(context -> showWind(context, false))
+                .then(windOption("local", true)).then(windOption("support", false))
                 .then(Commands.literal("weather")
                         .then(Commands.literal("on").executes(context -> setWeatherWind(context, true)))
                         .then(Commands.literal("off").executes(context -> setWeatherWind(context, false))));
@@ -108,6 +134,20 @@ final class PhysicsCommands {
             WorldPhysics.of(context.getSource().getLevel()).wind(value);
             return showWind(context, true);
         });
+    }
+
+    private static LiteralArgumentBuilder<CommandSourceStack> windOption(String name, boolean local) {
+        var option = Commands.literal(name);
+        for (boolean enabled : new boolean[]{true, false}) {
+            option.then(Commands.literal(enabled ? "on" : "off").executes(c -> {
+                var physics = WorldPhysics.of(c.getSource().getLevel());
+                if (local) physics.localWindEnabled(enabled); else physics.supportedWindSleep(enabled);
+                c.getSource().sendSuccess(() -> Component.translatable("message.aerolith.wind." + name
+                        + (enabled ? "_on" : "_off")), true);
+                return 1;
+            }));
+        }
+        return option;
     }
 
     private static int setWeatherWind(CommandContext<CommandSourceStack> context, boolean enabled) {
@@ -170,6 +210,10 @@ final class PhysicsCommands {
     private static int unsuitable(CommandContext<CommandSourceStack> context) {
         context.getSource().sendFailure(Component.translatable("message.aerolith.not_craft"));
         return 0;
+    }
+
+    private static String coordinates(Vec3 v) {
+        return String.format(Locale.ROOT, "(%.3f, %.3f, %.3f)", v.x, v.y, v.z);
     }
 
     private static String format(double n) {

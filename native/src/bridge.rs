@@ -247,6 +247,28 @@ pub extern "system" fn Java_dev_aerolith_NativePhysics_addDock<'a>(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_aerolith_NativePhysics_addMechanicalJoint<'a>(
+    mut env: EnvUnowned<'a>, _: JClass<'a>, world: jlong, first: jlong, second: jlong,
+    kind: jni::sys::jint, x: jdouble, y: jdouble, z: jdouble,
+    ax: jdouble, ay: jdouble, az: jdouble,
+    min: jdouble, max: jdouble, stiffness: jdouble, damping: jdouble,
+) -> jlong {
+    env.with_env(|_| {
+        let id = registry()?.allocate()?;
+        let axis = Vec3::new(ax, ay, az);
+        let constraint = match kind {
+            0 => docking::Constraint::Hinge { axis, limits: None },
+            1 => docking::Constraint::Hinge { axis, limits: Some([min, max]) },
+            2 => docking::Constraint::Suspension { axis, travel: [min, max], stiffness, damping },
+            _ => return Err(Fault::Argument("unknown joint kind")),
+        };
+        in_world(world, |w| w.add_constraint(id, first, second, Vec3::new(x, y, z), constraint))?;
+        Ok(id)
+    })
+    .resolve::<JavaException>()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_aerolith_NativePhysics_removeDock<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
@@ -325,6 +347,28 @@ pub extern "system" fn Java_dev_aerolith_NativePhysics_impulse<'a>(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_aerolith_NativePhysics_setLocalWinds<'a>(
+    mut env: EnvUnowned<'a>, _: JClass<'a>, world: jlong, balanced: jboolean, overrides: JDoubleArray<'a>,
+) {
+    env.with_env(|env| {
+        let values = read_array(env, &overrides, MAX_BODIES * 4)?;
+        let rows = records::<4>(&values, MAX_BODIES)?;
+        in_world(world, |w| {
+            for &[id,x,y,z] in rows {
+                if !id.is_finite() || id.fract() != 0. || w.crafts.get(&(id as i64)).is_none() {
+                    return Err(Fault::Argument("invalid local wind body"));
+                }
+                bound([x,y,z], -MAX_MEDIUM_SPEED, MAX_MEDIUM_SPEED, "local wind out of range")?;
+            }
+            for c in w.crafts.as_mut_slice() { c.local_wind = None; }
+            for &[id,x,y,z] in rows { w.craft_mut(id as i64)?.local_wind = Some(Vec3::new(x,y,z)); }
+            w.support_wind_sleep = balanced;
+            Ok(())
+        })
+    }).resolve::<JavaException>();
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_aerolith_NativePhysics_setEnvironment<'a>(
     mut env: EnvUnowned<'a>,
     _: JClass<'a>,
@@ -360,6 +404,16 @@ pub extern "system" fn Java_dev_aerolith_NativePhysics_setFlightBounds<'a>(
         })
     })
     .resolve::<JavaException>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_aerolith_NativePhysics_setFloodDisplacement<'a>(
+    mut env: EnvUnowned<'a>, _: JClass<'a>, world: jlong, body: jlong, correction: JDoubleArray<'a>,
+) {
+    env.with_env(|env| {
+        let data = read_array(env, &correction, 7 * 4)?;
+        in_world(world, |w| w.set_flood_displacement(body, &data))
+    }).resolve::<JavaException>();
 }
 
 #[unsafe(no_mangle)]

@@ -137,6 +137,31 @@ class GasGroupingTest {
         }
     }
 
+    @Test
+    void bucketFacePruningKeepsRoundedBoundaryPairsOnAllAxes() {
+        for (int axis = 0; axis < 3; axis++) for (double at : new double[]{-32, -16, 0, 16, 32, 29_999_984}) {
+            for (int sign : new int[]{-1, 1}) for (boolean pad : new boolean[]{false, true}) {
+                double reach = pad ? axis == 1 ? 8 : 16 : GasLayout.JOIN;
+                for (double q : new double[]{at - sign * reach, Math.nextDown(at - sign * reach),
+                        Math.nextUp(at - sign * reach)}) {
+                    var points = new ArrayList<double[]>();
+                    double[] p0 = {0, 0, 0}, p1 = {0, 0, 0}; p0[axis] = at; p1[axis] = q;
+                    points.add(p0); points.add(p1);
+                    // Force the hash index on; the isolated padding cannot join these two.
+                    for (int i = 0; i < 63; i++) points.add(new double[]{500 + 64 * i, 500, 500});
+                    assertEquals(legacyCluster(points), GasLayout.cluster(points));
+                    if (pad) {
+                        // A pad pair must satisfy the distance gate AND its smaller vertical span.
+                        double diff = p0[axis] - p1[axis];
+                        boolean want = Math.sqrt(diff * diff) <= GasLayout.JOIN
+                                || (diff * diff <= 16 * 16 && (axis != 1 || Math.abs(diff) <= 8));
+                        assertEquals(want, GasLayout.clusterPads(points, i -> true).getFirst().size() == 2);
+                    }
+                }
+            }
+        }
+    }
+
     /** Original scan: no spatial assumptions, evaluates distance against each existing member. */
     private static List<List<Integer>> legacyCluster(List<double[]> points) {
         var clusters = new ArrayList<List<Integer>>();
@@ -166,6 +191,29 @@ class GasGroupingTest {
             home.add(i);
         }
         return clusters;
+    }
+
+    @Test
+    void openAirReachFollowsTheDominantAxisAtAnyWorldPosition() {
+        for (int axis = 0; axis < 3; axis++) for (int sign : new int[]{-1, 1}) {
+            double[] dir = new double[3];
+            dir[axis] = sign;
+            var outlets = List.of(new double[]{0.25, 0.5, 0.75}, new double[]{2.25, 1.5, 3.75});
+            var near = GasLayout.planVolume(outlets, dir[0], dir[1], dir[2], (x, y, z) -> false);
+            int[] tip = {0, 0, 0};
+            tip[axis] = 32 * sign;
+            assertTrue(near.bounds().contains(tip[0], tip[1], tip[2]));
+            for (int offset : new int[]{-18_432, 18_432}) {
+                int dx = offset + 17, dy = 73, dz = -offset - 1_095;
+                var shifted = outlets.stream().map(p -> new double[]{p[0] + dx, p[1] + dy, p[2] + dz}).toList();
+                var actual = GasLayout.planVolume(shifted, dir[0], dir[1], dir[2], (x, y, z) -> false);
+                var b = near.bounds();
+                var expected = new GasLayout.Box(b.minX()+dx, b.minY()+dy, b.minZ()+dz,
+                        b.maxX()+dx, b.maxY()+dy, b.maxZ()+dz);
+                assertEquals(new GasLayout.VolumePlan(expected, List.of(expected), false), actual,
+                        "axis=" + axis + ", sign=" + sign + ", x offset=" + offset);
+            }
+        }
     }
 
     @Test

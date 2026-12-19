@@ -121,11 +121,14 @@ final class GameTests {
         add("exhaustrespondstoatmospheredensity", "aerolith_exhaust_density", 60, false, ExhaustGameTests::exhaustRespondsToAtmosphere);
         add("gasresolvedtrenchpushesshelteredcontrolunaffected", "aerolith_gas_pad", 160, false,
                 GasGameTests::resolvedTrenchPushesOnlyExposedPlayer);
+        add("gasroutedcorneropenswithdoor", "aerolith_gas_route", 300, false, GasRouteGameTests::opensWithDoor);
         add("gasoutletinsideblockstayssealed", "aerolith_gas_plug", 100, false, GasGameTests::solidTerrainAtMouthStaysSolid);
         add("gasventsaftershutdownwithoutstaleheat", "aerolith_gas_cooling", 180, false, GasLifecycleGameTests::stopCoolsWithoutReplayingLoads);
+        add("localwinddrivesreportedcraft", "aerolith_local_wind", 160, false, WindGameTests::localWindDrivesCraft);
         add("windsampling", "aerolith_exhaust_density", 60, false, WindGameTests::windSampling);
         add("flighttelemetryacceptedstateandstaleness", "aerolith_flight_telemetry", 120, false,
                 FlightTelemetryGameTests::acceptedStateAndStaleness);
+        add("optinfloodingfollowswetbreachandrepair", "aerolith_flood", 120, false, FloodCompartmentGameTests::progressiveFlooding);
         add("addedmassmovesthecenterofmasswithoutrebuildingthehull", "aerolith_mass_1", 100, false, MassGameTests::addedMassMovesTheCenterOfMassWithoutRebuildingTheHull);
         add("theengineweighswhattheapisays", "aerolith_mass_2", 100, false, MassGameTests::theEngineWeighsWhatTheApiSays);
         add("everypointofamovingcraftkeepsitsvelocitywhenthemasschanges", "aerolith_mass_3", 100, false, MassGameTests::everyPointOfAMovingCraftKeepsItsVelocityWhenTheMassChanges);
@@ -144,9 +147,12 @@ final class GameTests {
         add("dephysicalizeoperatorcommand", "aerolith_dephysicalize", 40, false,
                 DephysicalizeGameTests::operatorCommandRestoresParkedCraft);
         add("stagepreservesunpublishedvelocity", "aerolith_stage_refusal", 80, false, CraftStagingGameTests::immediateVelocity);
+        add("mechanicalhingepivotsandstops", "aerolith_hinge", 160, false, ArticulationGameTests::limitedHinge);
+        add("mechanicalsuspensiondeflectsandreturns", "aerolith_spring", 180, false, ArticulationGameTests::sprungGuide);
         add("dockingjointssharesmomentumandreleases", "aerolith_docking_momentum", 100, false, CraftDockingGameTests::jointsShareMomentumAndRelease);
         add("dockinglinksremovedonbodyrebuildanddiscard", "aerolith_docking_cleanup", 100, false, CraftDockingGameTests::removesLinksOnBodyReplacementAndDiscard);
         add("junocraftfullphysicslifecycle", "aerolith_juno_api", 100, false, JunoLifecycleGameTests::stagedDockedMeasuredAndRestored);
+        add("prestepacceptsforceonlyforthesubmittedframe", "aerolith_pre_step", 160, false, PhysicsStepGameTests::exactStep);
         FUNCTIONS.register(bus);
         bus.addListener(GameTests::registerInstances);
     }

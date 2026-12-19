@@ -3,7 +3,7 @@ Rapier 0.26.1 (Apache-2.0, see LICENSE) with changes for Aerolith, each marked A
 - contact constraints are solved to a tolerance, with conjugate gradients over the Gauss-Seidel sweeps (`Accelerator`);
 - a contact refinement deadline can end that iteration early after four sweeps, and drops further stiffness refinement
   after the first stiffness correction if out of budget; it never skips integration or collision detection.
-- the accelerator caches fixed response weights per run and only tracks the impulses that its sweep changes;
+- the accelerator caches fixed response weights per run, tracks only impulses its sweep changes, and carries a slot cursor from two-body to one-body batches instead of scanning the contact counts again per iteration;
 - a contact that carries much more than its own effective mass gets stiffer, with `contact_sag` as the target for static load;
 - warmstart impulses are kept as forces, and those of friction in world space, so that neither a change of the step nor of
   the tangent basis kicks resting bodies;

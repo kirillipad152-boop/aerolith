@@ -6,6 +6,12 @@ pub(super) struct Dock {
     joint: ImpulseJointHandle,
 }
 
+pub(super) enum Constraint {
+    Fixed,
+    Hinge { axis: Vec3, limits: Option<[f64; 2]> },
+    Suspension { axis: Vec3, travel: [f64; 2], stiffness: f64, damping: f64 },
+}
+
 const DOCK_STATE: usize = STATE_LEN + 3;
 
 impl World {
@@ -24,6 +30,10 @@ impl World {
     }
 
     pub(super) fn add_dock(&mut self, id: i64, first: i64, second: i64, point: Vec3) -> Result<()> {
+        self.add_constraint(id, first, second, point, Constraint::Fixed)
+    }
+
+    pub(super) fn add_constraint(&mut self, id: i64, first: i64, second: i64, point: Vec3, constraint: Constraint) -> Result<()> {
         if first == second || self.docks.contains_key(&id) || self.docks.len() >= MAX_BODIES {
             return Err(Fault::Argument("invalid docking pair or constraint handle"));
         }
@@ -36,20 +46,40 @@ impl World {
             Ok(craft.handle)
         };
         let (a, b) = (active(first)?, active(second)?);
-        // Freeze their current relative transform. Both frames start as the same world pose,
-        // so the solver sees no artificial separation/orientation error at capture.
-        let frame = Pose::from_parts(Translation3::from(point), *self.bodies[a].rotation());
+        // Use ONE common world frame, transformed independently into both rigid bodies. The current
+        // pose is rest/zero displacement even when the partners already have different orientations.
+        let rotation_for = |axis: Vec3| -> Result<_> {
+            bound(axis.iter().copied(), -1.001, 1.001, "invalid joint axis")?;
+            if (axis.norm_squared() - 1.0).abs() > 1e-5 { return Err(Fault::Argument("joint axis is not unit length")); }
+            Ok(GenericJoint::complete_ang_frame(rapier3d_f64::na::Unit::new_normalize(axis)))
+        };
+        let valid_interval = |limits: [f64; 2], cap: f64| {
+            limits[0] >= -cap && limits[0] <= 0. && limits[1] >= 0. && limits[1] <= cap && limits[0] < limits[1]
+        };
+        let (rotation, builder) = match constraint {
+            Constraint::Fixed => (*self.bodies[a].rotation(), GenericJointBuilder::new(JointAxesMask::LOCKED_FIXED_AXES)),
+            Constraint::Hinge { axis, limits } => {
+                let mut hinge = GenericJointBuilder::new(JointAxesMask::LOCKED_REVOLUTE_AXES);
+                if let Some(limits) = limits {
+                    if !valid_interval(limits, std::f64::consts::PI) { return Err(Fault::Argument("invalid hinge limits")); }
+                    hinge = hinge.limits(JointAxis::AngX, limits);
+                }
+                (rotation_for(axis)?, hinge)
+            },
+            Constraint::Suspension { axis, travel, stiffness, damping } => {
+                if !valid_interval(travel, 8.) || !(stiffness > 0. && stiffness <= 1e9)
+                    || !(0.0..=1e8).contains(&damping) { return Err(Fault::Argument("invalid suspension parameters")); }
+                (rotation_for(axis)?, GenericJointBuilder::new(JointAxesMask::LOCKED_PRISMATIC_AXES)
+                    .limits(JointAxis::LinX, travel)
+                    .motor_model(JointAxis::LinX, MotorModel::ForceBased)
+                    .motor_position(JointAxis::LinX, 0., stiffness, damping))
+            },
+        };
+        let frame = Pose::from_parts(Translation3::from(point), rotation);
         let local_a = self.bodies[a].position().inverse() * frame;
         let local_b = self.bodies[b].position().inverse() * frame;
-        let joint = self.impulse_joints.insert(
-            a, b,
-            FixedJointBuilder::new()
-                .local_frame1(local_a)
-                .local_frame2(local_b)
-                // Keep normal collision handling, including between these two hulls.
-                .contacts_enabled(true),
-            true,
-        );
+        let joint = self.impulse_joints.insert(a, b,
+            builder.local_frame1(local_a).local_frame2(local_b).contacts_enabled(true), true);
         self.docks.insert(id, Dock { first, second, joint });
         for (id, handle) in [(first, a), (second, b)] {
             self.crafts.get_mut(&id).unwrap().dock_count += 1;

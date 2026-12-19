@@ -249,6 +249,7 @@ pub(crate) struct GasGrid {
     fluid_mask: Vec<u8>,
     region: Vec<u8>,
     open_air: Vec<u8>,
+    has_sealed_fluid: bool,
     open_sponge: Vec<u8>,
     open_sponge_cells: Vec<(u32, u32)>, // cell and brick; MAX_CELLS fits both
     flood_queue: Vec<usize>,
@@ -394,6 +395,7 @@ impl GasGrid {
             fluid_mask: vec![0; cells],
             region: vec![1; cells],
             open_air: vec![0; cells],
+            has_sealed_fluid: true,
             open_sponge: vec![0; cells],
             open_sponge_cells: Vec::new(),
             flood_queue: Vec::new(),
@@ -1332,6 +1334,11 @@ impl GasGrid {
                 tail += 1;
             }
         }
+
+        // Only disconnected in-region fluid accepts shell mass. Recompute with
+        // open_air whenever geometry changes, not on each active-brick sweep.
+        self.has_sealed_fluid = !all_open && self.region.iter().zip(&self.solid).zip(&self.open_air)
+            .any(|((&region, &solid), &open)| region != 0 && solid == 0 && open == 0);
 
         // Layer 1: one open cell inward from Layer 2 to damp outgoing waves smoothly without sealed-room leakage.
         let layer2_count = self.open_sponge_cells.len();
@@ -2370,25 +2377,31 @@ impl GasGrid {
             }
         }
 
-        let mut rz = if use_mg {
-            self.mg_precondition_sparse(k)
+        let tol_limit = (self.pressure_tolerance as f64).powi(2) * fluid as f64 / (base + 6.0 * k) as f64;
+        // An accepted initial residual means the iteration loop never reads
+        // a search direction. Do not run a multigrid cycle just to discard it.
+        let mut rz = if r_diag_norm <= tol_limit {
+            0.0
         } else {
+            let initial_rz = if use_mg {
+                self.mg_precondition_sparse(k)
+            } else {
+                for &span in &self.active_spans {
+                    let row = (span.z * ny + span.y) * nx;
+                    for x in span.x0..span.x1 {
+                        let c = row + x;
+                        self.cg_z[c] = self.cg_r[c] * self.cg_inv[c];
+                    }
+                }
+                r_diag_norm
+            };
+
             for &span in &self.active_spans {
                 let row = (span.z * ny + span.y) * nx;
-                for x in span.x0..span.x1 {
-                    let c = row + x;
-                    self.cg_z[c] = self.cg_r[c] * self.cg_inv[c];
-                }
+                self.cg_d[row + span.x0..row + span.x1].copy_from_slice(&self.cg_z[row + span.x0..row + span.x1]);
             }
-            r_diag_norm
+            initial_rz
         };
-
-        for &span in &self.active_spans {
-            let row = (span.z * ny + span.y) * nx;
-            self.cg_d[row + span.x0..row + span.x1].copy_from_slice(&self.cg_z[row + span.x0..row + span.x1]);
-        }
-
-        let tol_limit = (self.pressure_tolerance as f64).powi(2) * fluid as f64 / (base + 6.0 * k) as f64;
         let mut sweeps = 0usize;
 
         for _ in 0..self.pressure_iterations {
@@ -3417,6 +3430,9 @@ impl GasGrid {
     }
 
     fn exchange_with_shell_bricks(&mut self, dt: f32, c2: f32) {
+        if !self.has_sealed_fluid {
+            return;
+        }
         let nx = self.nx;
         let ny = self.ny;
         let nz = self.nz;
@@ -3982,6 +3998,7 @@ fn open_air_and_sponge_match_a_reference_search_for_open_and_sealed_geometry() {
                 }
             }
         }
+        assert_eq!(grid.has_sealed_fluid, (0..cells).any(|c| open_cell(c) && open[c] == 0), "scene {scene}");
         assert_eq!(grid.open_air, open, "scene {scene}");
         assert_eq!(grid.open_sponge, sponge, "scene {scene}");
     }

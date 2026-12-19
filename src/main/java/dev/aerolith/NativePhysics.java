@@ -27,13 +27,19 @@ final class NativePhysics {
             double[] masses, double[] extra, double[] surfaces, double[] cavities);
     /** Sets the mass added on top of the hull's own: records of center, half extents and density, none to remove it. */
     static native void setExtraMass(long world, long body, double[] masses);
+    // Signed cave displacement delta: up to 4 local center/half-extent/fraction records, never mass or drag.
+    static native void setFloodDisplacement(long world, long body, double[] correction);
     static native void removeBody(long world, long body);
     // Two pose records, each followed by the world COM, independent of movement and sleep.
     static native double[] dockingState(long world, long first, long second);
     static native long addDock(long world, long first, long second, double x, double y, double z);
+    static native long addMechanicalJoint(long world, long first, long second, int kind,
+            double x, double y, double z, double ax, double ay, double az,
+            double min, double max, double stiffness, double damping);
     static native void removeDock(long world, long dock);
     static native void setActive(long world, long body, boolean active);
     // Gravity tag and vector, planet radius and gravity, air density/reference altitude/scale, water density, optional vacuum altitude.
+    static native void setLocalWinds(long world, boolean supportedWindSleep, double[] idsAndWind);
     static native void setEnvironment(long world, double[] configuration);
     static native void setFlightBounds(long world, double minX, double minY, double minZ, double maxX, double maxY, double maxZ);
     static native void setSpeedLimit(long world, long body, double metersPerSecond);

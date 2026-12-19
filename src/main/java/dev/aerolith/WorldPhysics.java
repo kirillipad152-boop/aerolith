@@ -23,8 +23,10 @@ import java.util.concurrent.TimeoutException;
 import com.google.common.util.concurrent.Uninterruptibles;
 import dev.aerolith.api.AerolithEvents;
 import dev.aerolith.api.Docking;
+import dev.aerolith.api.MechanicalJoints;
 import dev.aerolith.api.FlightEnvironment;
 import dev.aerolith.api.FlightTelemetry;
+import dev.aerolith.api.PhysicsSteps;
 import dev.aerolith.api.WindSample;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.core.BlockPos;
@@ -75,6 +77,9 @@ public final class WorldPhysics {
     private StepResult landed;
     // Server-owned context of the sole in-flight (or collected, unapplied) result.
     private long stepSequence;
+    private final StepHooks stepHooks = new StepHooks();
+    private long lastAcceptedSequence, lastAcceptedSubmission, lastAcceptanceTick;
+    private PhysicsSteps.Accepted lastAcceptedSnapshot;
     private long submittedGameTick;
     private Vec3 submittedWind;
     private FlightEnvironment submittedEnvironment;
@@ -84,6 +89,8 @@ public final class WorldPhysics {
     private boolean failed;
     private Vec3 fixedWind = Vec3.ZERO;
     private boolean weatherWindEnabled;
+    private boolean localWindEnabled, supportedWindSleep, localWindApplied, supportedWindSleepApplied;
+    private static final double[] NO_LOCAL_WINDS = {};
     private Vec3 cachedWeatherWind;
     private long cachedWeatherWindTick;
     private FlightEnvironment environment = FlightEnvironment.NORMAL;
@@ -134,11 +141,14 @@ public final class WorldPhysics {
 
     private static final class Body {
         final CraftEntity craft;
+        Vec3 stepLocalWind;
         long id;
         boolean active = true;
         /** At rest in the engine: nothing about it can change until something outside touches it. */
         boolean asleep;
         boolean controlsDirty;
+        long inputSequence;
+        int inputCount;
         long checkAt;
         Terrain.Range ground;
         Map<ChunkPos, Terrain.Range> distantGround = Map.of();
@@ -267,7 +277,10 @@ public final class WorldPhysics {
     static void onUnload(LevelEvent.Unload event) {
         if (event.getLevel() instanceof ServerLevel level) {
             WorldPhysics physics = LEVELS.remove(level);
-            if (physics != null) physics.close();
+            if (physics != null) {
+                physics.stepHooks.clear();
+                physics.close();
+            }
         }
     }
 
@@ -298,6 +311,14 @@ public final class WorldPhysics {
     boolean isSimulated(CraftEntity craft) {
         Body body = crafts.get(craft);
         return !failed && body != null && body.id != 0 && body.active;
+    }
+
+    dev.aerolith.api.CraftMass massSnapshot(CraftEntity craft) {
+        Body body = crafts.get(craft);
+        PoseStamp stamp = !failed && body != null && body.id != 0 && body.active && !craft.anchored() ? body.poseStamp : null;
+        var clock = stamp == null ? null : new dev.aerolith.api.CraftMass.PoseClock(stamp.step, stamp.sampled, stamp.accepted);
+        return new dev.aerolith.api.CraftMass(craft.hull().mass, craft.extraMass(), craft.mass(),
+                craft.localCom(), craft.worldCenterOfMass(), level.getGameTime(), clock);
     }
 
     FlightTelemetry flightTelemetry(CraftEntity craft) {
@@ -335,6 +356,50 @@ public final class WorldPhysics {
         body.invalidPoseThrough = stepSequence;
     }
 
+    static PhysicsSteps.Accepted latestAcceptedStep(ServerLevel level) {
+        StepHooks.requireThread(level);
+        var physics = LEVELS.get(level);
+        if (physics == null || physics.lastAcceptedSequence == 0) return null;
+        if (physics.lastAcceptedSnapshot == null) {
+            physics.lastAcceptedSnapshot = new PhysicsSteps.Accepted(physics.lastAcceptedSequence,
+                    physics.lastAcceptedSubmission, physics.lastAcceptanceTick);
+        }
+        return physics.lastAcceptedSnapshot;
+    }
+
+    static PhysicsSteps.Subscription listenBeforeStep(ServerLevel level, PhysicsSteps.Listener listener) {
+        StepHooks.requireThread(level);
+        var physics = LEVELS.get(level);
+        if (physics == null) throw new IllegalStateException("Aerolith level is not loaded");
+        return physics.stepHooks.listen(level, listener);
+    }
+
+    PhysicsSteps.Result acceptStepForce(CraftEntity craft, Vec3 force, Vec3 point, long sequence) {
+        if (failed || world == 0) return PhysicsSteps.Result.ENGINE_UNAVAILABLE;
+        Body body = crafts.get(craft);
+        if (body == null || body.id == 0 || !body.active || craft.anchored() || craft.isRemoved()
+                || craft.level() != level) return PhysicsSteps.Result.INACTIVE_BODY;
+        if (body.inputSequence != sequence) {
+            body.inputSequence = sequence;
+            body.inputCount = 0;
+        }
+        if (body.inputCount >= PhysicsSteps.MAX_FORCES_PER_CRAFT) return PhysicsSteps.Result.BODY_LIMIT;
+        try {
+            // The worker is idle and the prior step was applied. Do not collect or wait on any future.
+            if (force.x != 0 || force.y != 0 || force.z != 0) {
+                double ix = force.x * STEP_SECONDS, iy = force.y * STEP_SECONDS, iz = force.z * STEP_SECONDS;
+                if (point == null) NativePhysics.loadAtCenter(world, body.id, ix, iy, iz);
+                else NativePhysics.loadAt(world, body.id, ix, iy, iz, point.x, point.y, point.z, false);
+                body.asleep = false;
+            }
+            body.inputCount++;
+            return PhysicsSteps.Result.APPLIED;
+        } catch (RuntimeException | LinkageError error) {
+            fail(error);
+            return PhysicsSteps.Result.ENGINE_UNAVAILABLE;
+        }
+    }
+
     boolean betweenSteps() {
         return flight == null && landed == null;
     }
@@ -349,6 +414,11 @@ public final class WorldPhysics {
     }
 
     static boolean isDocked(ServerLevel level, CraftEntity craft) {
+        WorldPhysics physics = LEVELS.get(level);
+        return physics != null && physics.docking.hasDock(craft);
+    }
+
+    static boolean isLinked(ServerLevel level, CraftEntity craft) {
         WorldPhysics physics = LEVELS.get(level);
         return physics != null && physics.docking.contains(craft);
     }
@@ -397,6 +467,64 @@ public final class WorldPhysics {
         } catch (RuntimeException | LinkageError failure) {
             fail(failure);
             return CraftDocking.result(Docking.Status.ENGINE_UNAVAILABLE, null, null);
+        }
+    }
+
+    private MechanicalJoints.Status jointPreflight(CraftEntity a, Vec3 pa, CraftEntity b, Vec3 pb) {
+        if (!CraftDocking.validPair(level, a, b)) return MechanicalJoints.Status.INVALID_CRAFT;
+        if (!a.hull().localBounds.inflate(0.75).contains(pa) || !b.hull().localBounds.inflate(0.75).contains(pb)) {
+            return MechanicalJoints.Status.ANCHOR_OUTSIDE_HULL;
+        }
+        if (a.anchored() || b.anchored()) return MechanicalJoints.Status.INACTIVE;
+        return docking.connected(a, b) ? MechanicalJoints.Status.ALREADY_CONNECTED : null;
+    }
+
+    private static MechanicalJoints.Result refused(MechanicalJoints.Status status) {
+        return new MechanicalJoints.Result(status, java.util.Optional.empty());
+    }
+
+    MechanicalJoints.Result tryAttachJoint(CraftEntity first, Vec3 pa, CraftEntity second, Vec3 pb,
+            Vec3 localAxis, MechanicalJoints.Spec spec) {
+        requireDockingThread();
+        var blocked = jointPreflight(first, pa, second, pb);
+        if (blocked != null) return refused(blocked);
+        try {
+            finishPoseBeforeHullEdit();
+            blocked = jointPreflight(first, pa, second, pb); // callbacks can invalidate craft
+            if (blocked != null) return refused(blocked);
+            if (failed || world == 0) return refused(MechanicalJoints.Status.ENGINE_UNAVAILABLE);
+            Body a = crafts.get(first), b = crafts.get(second);
+            if (a == null || b == null || a.id == 0 || b.id == 0 || !a.active || !b.active) {
+                return refused(MechanicalJoints.Status.INACTIVE);
+            }
+            double[] states = NativePhysics.dockingState(world, a.id, b.id);
+            var poseA = CraftDocking.Pose.nativeState(states, 0);
+            var poseB = CraftDocking.Pose.nativeState(states, 16);
+            Vec3 worldA = poseA.origin().add(poseA.rotate(pa)), worldB = poseB.origin().add(poseB.rotate(pb));
+            if (worldA.distanceToSqr(worldB) > 0.25*0.25) return refused(MechanicalJoints.Status.GAP_TOO_LARGE);
+            if (poseA.pointVelocity(worldA).distanceToSqr(poseB.pointVelocity(worldB)) > 1.5*1.5
+                    || poseA.spin().distanceToSqr(poseB.spin()) > 0.5*0.5) {
+                return refused(MechanicalJoints.Status.MOVING_TOO_FAST);
+            }
+            Vec3 point = worldA.lerp(worldB, 0.5), axis = poseA.rotate(localAxis);
+            int kind;
+            double min, max, k = 0, c = 0;
+            if (spec instanceof MechanicalJoints.Hinge h) {
+                kind = h.limited() ? 1 : 0; min = h.lowerRadians(); max = h.upperRadians();
+            } else {
+                var suspension = (MechanicalJoints.Suspension) spec;
+                kind = 2; min = suspension.lowerMeters(); max = suspension.upperMeters();
+                k = suspension.stiffness(); c = suspension.damping();
+            }
+            long id = NativePhysics.addMechanicalJoint(world, a.id, b.id, kind, point.x, point.y, point.z,
+                    axis.x, axis.y, axis.z, min, max, k, c);
+            wakeForDocking(first);
+            wakeForDocking(second);
+            return new MechanicalJoints.Result(MechanicalJoints.Status.ATTACHED,
+                    java.util.Optional.of(docking.addMechanical(first, second, id)));
+        } catch (RuntimeException | LinkageError failure) {
+            fail(failure);
+            return refused(MechanicalJoints.Status.ENGINE_UNAVAILABLE);
         }
     }
 
@@ -796,7 +924,8 @@ public final class WorldPhysics {
 
     private void claimDistant(Body body, Map<ChunkPos, Terrain.Range> ranges) {
         for (var entry : ranges.entrySet()) {
-            terrain.claim(body.distantGround.get(entry.getKey()), entry.getValue());
+            var prior = body.distantGround.get(entry.getKey());
+            if (!entry.getValue().equals(prior)) terrain.claim(prior, entry.getValue());
         }
         for (var entry : body.distantGround.entrySet()) {
             if (!ranges.containsKey(entry.getKey())) terrain.claim(entry.getValue(), null);
@@ -897,6 +1026,9 @@ public final class WorldPhysics {
                     body.asleep = false;
                 }
             }
+            if (body.id != 0 && craft.floodCompartments != null) {
+                craft.floodCompartments.advance(level, craft, world, body.id, STEP_SECONDS, appliedEnvironment.waterDensity() > 0);
+            }
             if (body.id != 0) applyControls(body);
             if (body.id != 0 && body.active) {
                 craft.loads.apply(craft, world, body.id, body.asleep, environment);
@@ -917,8 +1049,11 @@ public final class WorldPhysics {
                 border.getMaxX(), 20_000_000, border.getMaxZ());
         long steppingWorld = world, delay = testStepDelayMs;
         Vec3 steppingWind = wind();
+        stageLocalWind(steppingWind);
         long[] watches = airWatches.isEmpty() ? NativePhysics.NO_WATCHES : airWatches.stream().mapToLong(body -> body.id).toArray();
         airWatches.clear();
+        stepHooks.beforeSubmit(level, this, stepSequence + 1, now);
+        if (failed || world != steppingWorld) return; // A native load failure closed the world.
         stepSequence++;
         submittedGameTick = now;
         submittedWind = steppingWind;
@@ -970,11 +1105,14 @@ public final class WorldPhysics {
         }
         awake = moved.length / NativePhysics.RECORD;
         long applyStart = Perf.begin();
-        PoseStamp stamp = moved.length == 0 ? null
+        PoseStamp sharedStamp = moved.length == 0 ? null
                 : new PoseStamp(stepSequence, submittedGameTick, now, submittedWind, submittedEnvironment);
         for (int i = 0; i < moved.length; i += NativePhysics.RECORD) {
             Body body = bodies.get((long) moved[i]);
             if (body == null || body.craft.isRemoved()) continue;
+            PoseStamp stamp = localWindApplied && body.stepLocalWind != null
+                    ? new PoseStamp(stepSequence, submittedGameTick, now, body.stepLocalWind, submittedEnvironment)
+                    : sharedStamp;
             body.asleep = moved[i + NativePhysics.RECORD - 1] != 0;
             body.checkAt = now + REST_CHECK_TICKS;
             // Non-watched bodies pay only for one shared stamp and a few primitive writes.
@@ -990,10 +1128,14 @@ public final class WorldPhysics {
             }
         }
         Perf.end("server.apply", applyStart);
+        lastAcceptedSequence = stepSequence;
+        lastAcceptedSubmission = submittedGameTick;
+        lastAcceptanceTick = now;
+        lastAcceptedSnapshot = null;
         AerolithEvents.dispatchPostStep(level);
     }
 
-    private static final double STEP_SECONDS = 0.05;
+    private static final double STEP_SECONDS = PhysicsSteps.STEP_SECONDS;
     /** Clearance for terrain shapes extending outside their block. */
     private static final double TERRAIN_CLEARANCE = 1.25;
     private static final double SPIN_TRAVEL = DEFAULT_FLIGHT_SPEED * STEP_SECONDS;
@@ -1072,9 +1214,40 @@ public final class WorldPhysics {
         return cachedWeatherWind;
     }
 
+    void localWindEnabled(boolean enabled) { localWindEnabled = enabled; }
+    boolean localWindEnabled() { return localWindEnabled; }
+    void supportedWindSleep(boolean enabled) { supportedWindSleep = enabled; }
+    boolean supportedWindSleep() { return supportedWindSleep; }
+
+    /** Called only between native steps. The worker sees a snapshot, never Minecraft world objects. */
+    private void stageLocalWind(Vec3 ambient) {
+        if (!localWindEnabled && !localWindApplied && supportedWindSleep == supportedWindSleepApplied) return;
+        double[] rows = NO_LOCAL_WINDS;
+        if (localWindEnabled) {
+            var terrainView = new ExhaustFlow.LoadedTerrain(level);
+            int n = 0;
+            for (Body body : bodies.values()) {
+                body.stepLocalWind = null;
+                if (!body.active || body.craft.isRemoved()) continue;
+                Vec3 local = LocalWind.sample(terrainView, appliedEnvironment, weatherWindEnabled,
+                        body.craft.worldCenterOfMass(), ambient);
+                if (local.equals(ambient)) continue;
+                body.stepLocalWind = local;
+                if (rows == NO_LOCAL_WINDS) rows = new double[4 * bodies.size()];
+                rows[n++] = body.id; rows[n++] = local.x; rows[n++] = local.y; rows[n++] = local.z;
+            }
+            if (n != rows.length) rows = Arrays.copyOf(rows, n);
+        }
+        NativePhysics.setLocalWinds(world, supportedWindSleep, rows);
+        localWindApplied = localWindEnabled;
+        supportedWindSleepApplied = supportedWindSleep;
+    }
+
     WindSample sampleWind(Vec3 position) {
         double density = environment.airDensityAt(position);
-        return density == 0 ? WindSample.VACUUM : new WindSample(wind(), density);
+        return density == 0 ? WindSample.VACUUM : new WindSample(localWindEnabled
+                ? LocalWind.sample(new ExhaustFlow.LoadedTerrain(level), environment, weatherWindEnabled, position, wind())
+                : wind(), density);
     }
 
     void environment(FlightEnvironment value) {
@@ -1150,6 +1323,8 @@ public final class WorldPhysics {
     }
 
     private void close() {
+        lastAcceptedSequence = 0;
+        lastAcceptedSnapshot = null;
         try {
             collectStep();
         } catch (CompletionException ignored) {

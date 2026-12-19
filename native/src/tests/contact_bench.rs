@@ -126,3 +126,89 @@ fn flight_retains_potential_obstacles_and_allows_isolated_motion() {
     assert_eq!(crafts.iter().enumerate().filter(|(index, _)| world.flight.is_free(*index))
                    .map(|(_, craft)| craft.id).collect::<Vec<_>>(), vec![130]);
 }
+
+fn cap_cases() -> Vec<(UnitQuaternion<f64>, UnitQuaternion<f64>, f64, bool)> {
+    let mut cases = Vec::new();
+    for i in 0..257 {
+        let a = i as f64 * 0.117;
+        let from = UnitQuaternion::from_euler_angles(a.cos(), a.sin(), 0.7 * a);
+        let axis = rapier3d_f64::na::Unit::new_normalize(Vec3::new(a.cos(), a.sin(), 0.3));
+        for cap in [0.0_f64, 0.000_156_25, 0.0125, 0.375, 1.5, std::f64::consts::PI] {
+            for ratio in [0.0, 0.001, 0.1, 0.5, 0.98, 1.0-f64::EPSILON, 1.0, 1.0+f64::EPSILON, 1.01, 2.0] {
+                let to = UnitQuaternion::from_axis_angle(&axis, ratio * cap) * from;
+                for to in [to, UnitQuaternion::new_unchecked(-to.into_inner())] {
+                    for over in [false, true] { cases.push((from, to, cap, over)); }
+                }
+            }
+        }
+    }
+    cases
+}
+
+#[test]
+fn border_fast_path_and_shrinking_border_preserve_tangential_motion() {
+    for (x, prior, vx, allowed_x, allowed_vx) in [
+        (8., 8., 2., 8., 2.),        // Inside the current border.
+        (10., 12., 2., 10., 2.),     // Exactly on it: touching is not crossing.
+        (11., 12., -2., 11., -2.),   // Shrunk onto the craft: moving back in.
+        (13., 12., 2., 12., 0.),     // Outside and trying to move farther out.
+        (-15., -12., 2., -12., 2.),  // Clamp a pose correction, keep inward velocity.
+        (-14., -8., -2., -10., 0.),  // Ordinary outward crossing.
+    ] {
+        let mut body = RigidBodyBuilder::dynamic()
+            .translation(Vec3::new(x, 1., 2.))
+            .linvel(Vec3::new(vx, -3., 4.))
+            .build();
+        constrain_to_world(&mut body, Pos::new(prior, 1., 2.), UnitQuaternion::identity(),
+                           Vec3::repeat(-10.), Vec3::repeat(10.));
+        assert_eq!(*body.translation(), Vec3::new(allowed_x, 1., 2.));
+        assert_eq!(*body.linvel(), Vec3::new(allowed_vx, -3., 4.));
+    }
+}
+
+#[test]
+fn motion_caps_match_exact_nalgebra_angle_including_the_boundary() {
+    for (from, to, cap, over) in cap_cases() {
+        let angle = from.angle_to(&to);
+        assert_eq!(motion_cap_angle(&from, &to, cap, over).map(f64::to_bits),
+                   (over || angle > cap).then_some(angle.to_bits()));
+    }
+}
+
+#[test]
+#[ignore = "release-mode microbenchmark for the post-solve angular guard only"]
+fn bench_motion_cap_guard() {
+    use std::hint::black_box;
+    let cases: Vec<_> = (0..4096).map(|i| {
+        let a = i as f64 * 0.021;
+        let from = UnitQuaternion::from_euler_angles(0.3 * a, a.cos(), 0.7 * a);
+        let cap = 0.375;
+        let ratio = if i % 20 == 0 { 1.0 + 0.2*a.cos() } else { 0.04*a.sin() };
+        let to = from * UnitQuaternion::from_euler_angles(0.25 * cap * ratio, cap * ratio, 0.0);
+        (from, to, cap, i % 37 == 0)
+    }).collect();
+    let mut old = Vec::new();
+    let mut new = Vec::new();
+    for i in 0..14 {
+        let mut sample = |fast: bool| {
+            let start = Instant::now();
+            let mut checksum = 0.;
+            for _ in 0..180 {
+                for (from, to, cap, over) in black_box(&cases) {
+                    let result = if fast { motion_cap_angle(from, to, *cap, *over) } else {
+                        let angle = from.angle_to(to);
+                        (*over || angle > *cap).then_some(angle)
+                    };
+                    checksum += result.unwrap_or(0.);
+                }
+            }
+            let t = start.elapsed().as_nanos() as f64 / (180 * cases.len()) as f64;
+            if i >= 2 { if fast { new.push(t) } else { old.push(t) }; }
+            black_box(checksum).to_bits()
+        };
+        assert_eq!(sample(i % 2 == 0), sample(i % 2 != 0));
+    }
+    old.sort_by(f64::total_cmp);
+    new.sort_by(f64::total_cmp);
+    eprintln!("ANGULAR_GUARD ns/test legacy={:.3} guarded={:.3}", old[old.len()/2], new[new.len()/2]);
+}

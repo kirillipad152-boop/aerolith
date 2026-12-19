@@ -94,7 +94,7 @@ overrides = ["minecraft:packed_ice=0.015", "minecraft:oak_planks=0.82"]
 - **Contacts:** the world and crafts use the blocks' `VoxelShape`s, including slabs and stairs. Voids are not filled by a common shell. In a merged hull collider the friction is taken from the block under each contact point and not averaged over the deck; different restitution stays with separate colliders. A contact is predicted over the path of one substep, so a body stops at a surface: a cube at 80 m/s enters a wall by 3 cm. Exact motion checking (CCD) turns on when a body travels more than its half-thickness in a substep. A face covered by a neighbouring box gives no contact, so a hull does not catch on the seams of terrain and decks.
 - **People, mobs and drops:** obstacles are tested against the rotated hull. Only mobs, not players or drops, apply their weight and footsteps at the support point. At sharp turns the carrying between ticks is approximate.
 - **Air:** pressure grows with the square of the relative speed, and tangential flow adds surface drag. Faces covered by neighbouring blocks are excluded. Add-ons can define wings and control surfaces with lift, drag and a smooth post-stall curve. This is not a flow simulation.
-- **Water:** the submerged volume and its centre give the buoyancy force `rho*g*V` and its moment. Sealed interior air adds displacement without adding collision shapes or drag on the air itself. Breaching a sealed hull removes that extra displacement. Sealing is tested on block cells, not every crack in a partial shape. The model does not simulate progressive flooding, ballast or waves.
+- **Water:** the submerged volume and its centre give the buoyancy force `rho*g*V` and its moment. Sealed interior air adds displacement without adding collision shapes or drag on the air itself. Breaching a sealed hull removes that extra displacement. Sealing is tested on block cells, not every crack in a partial shape. Ordinary hulls do not flood progressively. Add-ons can opt rectangular compartments into [progressive flooding](docs/compartments-and-mass.md), which removes buoyancy without simulating ballast motion, waves or water blocks.
 - **Integration:** a game tick is `0.05 s`. For fast collisions, loads and water the engine uses four substeps of `0.0125 s`. If all active bodies move slowly on dry support with no extra load, the solver may take a single contact step. Sleeping bodies wake from a push, wind, or a change of support or water. `/tick freeze` pauses simulation. The default linear limit is `80 m/s`; add-ons can raise it. Spin remains limited to `30 rad/s` and `80 m/s` at the edge from rotation alone. Movement respects the world border and Minecraft's entity coordinate range. With 48 or more active bodies, work can be split across up to eight workers, leaving two cores for the game by default.
 - **Off the server tick:** physics computes on a worker; the server applies completed poses. If a step is late, the tick waits at most 15 ms at that point, then keeps the last pose until the step is ready. Immediate edits or API impulses can still wait for the in-flight step. Use `-Daerolith.syncPhysics=true` to wait for every step before the server tick continues.
 - **Solver budget:** the 35 ms target is divided among the physics substeps. Once a substep uses its share, the solver stops refining after at least four contact sweeps per pass (or earlier if converged). Contact detection, integration and CCD still run. If the full step exceeds the target, the next one starts with a lower sweep cap. This is a quality/work trade-off, not a hard limit on tick time. Set `AEROLITH_TICK_BUDGET_MS=0` to disable it or `AEROLITH_THREADS=1` to run the solver without a worker pool.
@@ -144,11 +144,16 @@ The default remains still air. Operators can use `/aerolith wind weather on` to 
 dimension, `/aerolith wind` to see the current dimension-wide vector, and `/aerolith wind weather off` to
 restore the last fixed wind. `/aerolith wind <x> <y> <z>` sets a fixed vector and exits weather mode.
 Settings are in memory; add-ons can reapply them after a level loads with `AerolithApi.setWeatherWindEnabled(level, true)`.
-Wind has smooth gusts and direction changes and gets stronger with rain and thunder. It is shared by all
-crafts in the dimension, not a local airflow or terrain shelter simulation. The same vector feeds craft
+Wind has smooth gusts and direction changes and gets stronger with rain and thunder. By default it is shared by all
+crafts in the dimension; no local terrain shelter is evaluated. The same vector feeds craft
 aerodynamics; local air density still follows the atmosphere profile and wind is zero when sampled in vacuum.
 Changing wind can keep parked, unanchored craft awake in the existing physics engine. On busy servers,
 anchor parked craft and check server tick times before enabling weather wind permanently.
+
+Two independent experimental switches are off by default. `/aerolith wind local on` enables loaded-block shelter
+for craft and local API queries. `/aerolith wind support on` tests whether the actual floor contacts can balance
+wind force **and** torque before waking an already parked hull. Stacks, marginal and unproven supports still wake.
+See [local wind: commands, API, limits and cost](docs/local-wind.md).
 
 On the server thread, sample at the pad immediately before the in-game ignition request commits:
 

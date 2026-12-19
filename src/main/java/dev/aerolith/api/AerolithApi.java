@@ -159,13 +159,14 @@ public final class AerolithApi {
                 Objects.requireNonNull(limits, "limits"));
     }
 
-    /** True when the craft has at least one live experimental craft-to-craft joint (server thread). */
+    /** True when the craft has at least one live fixed dock (a hinge or suspension alone is not a dock) (server thread). */
     public static boolean isDocked(CraftHandle craft) {
         return InternalApi.isDocked(Objects.requireNonNull(craft, "craft"));
     }
 
     /**
      * Moves a live, unanchored craft to a different dimension on the same server. Call on the server thread.
+     * Release all joints before moving one craft to another level.
      * The destination pose is given by the world-space center of mass and orientation, with world-space velocities
      * in m/s and rad/s. The saved speed limit is raised if needed for the requested linear velocity;
      * normal physics limits otherwise apply. The caller chooses a clear arrival site.
@@ -219,6 +220,23 @@ public final class AerolithApi {
     /** Returns whether automatic weather wind is enabled in this dimension. */
     public static boolean isWeatherWindEnabled(ServerLevel level) {
         return InternalApi.isWeatherWindEnabled(Objects.requireNonNull(level, "level"));
+    }
+
+    /** Opt-in loaded-terrain shelter for craft and API samples, once per accepted step at craft COM.
+     * Weather is projected onto the local gravity tangent; fixed wind retains its direction. Not persisted. */
+    public static void setLocalWindEnabled(ServerLevel level, boolean enabled) {
+        InternalApi.setLocalWindEnabled(Objects.requireNonNull(level,"level"), enabled);
+    }
+    public static boolean isLocalWindEnabled(ServerLevel level) {
+        return InternalApi.isLocalWindEnabled(Objects.requireNonNull(level,"level"));
+    }
+    /** Opt-in: keep a sleeping dry hull resting only when its four static contacts can balance
+     * the wind force and torque. Unsupported and marginal cases use the normal wake path. Not persisted. */
+    public static void setSupportedWindSleep(ServerLevel level, boolean enabled) {
+        InternalApi.setSupportedWindSleep(Objects.requireNonNull(level,"level"), enabled);
+    }
+    public static boolean isSupportedWindSleep(ServerLevel level) {
+        return InternalApi.isSupportedWindSleep(Objects.requireNonNull(level,"level"));
     }
 
     /**

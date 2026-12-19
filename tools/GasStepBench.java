@@ -18,10 +18,11 @@ public class GasStepBench {
     private static long now() { return SINGLE ? GasDomain.cpuNanos() : System.nanoTime(); }
 
     public static void main(String[] args) throws Exception {
-        List<String> all = List.of("free", "pad", "wet-pad", "mouth", "moving", "large-wet", "moving-walls", "idle-walls");
+        List<String> all = List.of("free", "pad", "wet-pad", "mouth", "moving", "large-wet", "moving-walls", "idle-walls", "sealed-settle");
         for (String scene : args.length == 0 ? all : List.of(args)) {
             if (!all.contains(scene)) throw new IllegalArgumentException("Unknown scene: " + scene);
-            run(scene);
+            if (scene.equals("sealed-settle")) sealedSettle();
+            else run(scene);
         }
     }
 
@@ -114,6 +115,50 @@ public class GasStepBench {
         System.out.printf(Locale.ROOT, "%s work=%.3f solver=%.3f walls=%.3f ms/step cells=%.0f iterations=%.2f "
                         + "steam=%.6f kg sha256=%s%n", scene, work / 1e6 / steps, solve / 1e6 / steps,
                 walls / 1e6 / steps, (double) cells / steps, (double) iterations / steps, steam, HexFormat.of().formatHex(sha.digest()));
+    }
+
+    /** A closed chamber filled uniformly, then vented and disturbed. Exercises zero-PCG-sweep
+     *  steps and the first nonzero sweep after them, without changing solver settings. */
+    private static void sealedSettle() throws Exception {
+        int nx = 24, ny = 12, nz = 24;
+        int settleStart = 16, vent = 80, end = 104;
+        long work = 0;
+        int settled = 0, restarted = 0;
+        MessageDigest sha = MessageDigest.getInstance("SHA-256");
+        var out = new DataOutputStream(new DigestOutputStream(OutputStream.nullOutputStream(), sha));
+        try (GasGrid g = new GasGrid(nx, ny, nz, 1.0f)) {
+            byte[] mask = new byte[nx * ny * nz];
+            for (int z = 0; z < nz; z++) for (int y = 0; y < ny; y++) for (int x = 0; x < nx; x++) {
+                if (x == 0 || x == nx - 1 || y == 0 || y == ny - 1 || z == 0 || z == nz - 1)
+                    mask[(z * ny + y) * nx + x] = 1;
+            }
+            g.setSolids(mask);
+            // A drop in the exterior pressure does not disturb air trapped in a sealed room.
+            g.setAmbient(1.30f);
+            g.setAmbientDensity(1.225f);
+            for (int t = 0; t < end; t++) {
+                if (t == vent) {
+                    g.setSolid(0, ny / 2, nz / 2, false);
+                    g.inject(nx / 2, ny / 2, nz / 2, 0.5, 10, 0, 0, 300, 0.1, 0.1);
+                }
+                long a = now();
+                g.step(0.1f);
+                long elapsed = now() - a;
+                if (t >= settleStart && t < vent) {
+                    work += elapsed;
+                    if (g.iterationsLastStep() == 0 && g.cellsLastStep() > 0) settled++;
+                }
+                if (t >= vent && g.iterationsLastStep() > 0) restarted++;
+                out.writeInt(g.cellsLastStep());
+                out.writeInt(g.iterationsLastStep());
+                out.writeFloat(g.residualLastStep());
+                if (t == 0 || t == settleStart || t == vent - 1 || t == vent || t == end - 1) fields(g, out);
+            }
+        }
+        if (settled == 0 || restarted == 0) throw new AssertionError("settled=" + settled + ", restarted=" + restarted);
+        System.out.printf(Locale.ROOT, "sealed-settle work=%.3f ms/step settled=%d/%d restarted=%d/%d sha256=%s%n",
+                work / 1e6 / (vent - settleStart), settled, vent - settleStart, restarted, end - vent,
+                HexFormat.of().formatHex(sha.digest()));
     }
 
     private static void fields(GasGrid g, DataOutputStream out) throws Exception {
